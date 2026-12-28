@@ -1330,67 +1330,17 @@ download_from_url() {
 }
 
 version_update_check() {
-    pushd "tmp$$" >/dev/null
-    if [[ $platform == "macos" && ! -s ../saved/firstrun ]]; then
-        /usr/bin/xattr -cr ../bin/macos
-    fi
-    log "Checking for updates..."
-    if [[ $branch_current == "main" || -z $branch_current ]]; then
-        download_from_url "https://api.github.com/repos/LukeZGD/Legacy-iOS-Kit/releases/latest" latest
-        github_api=$(cat latest 2>/dev/null)
-        version_latest=$(echo "$github_api" | $jq -r '.name')
-        version_latest=${version_latest#Latest-}
-        git_hash_latest=$(echo "$github_api" | $jq -r '.target_commitish')
-    else
-        local response=$($curl -sS -D - "https://api.github.com/repos/LukeZGD/Legacy-iOS-Kit/commits?sha=$branch_current&per_page=1&page=1")
-        git_hash_latest=$(printf '%s\n' "$response" | awk 'BEGIN { found = 0 } found { print; next } /^(\r)?$/ { found = 1 }' | $jq -r '.[0].sha')
-        commits_latest=$(printf '%s\n' "$response" | sed -n 's/.*[Ll]ink:.*page=\([0-9][0-9]*\)>; rel="last".*/\1/p')
-    fi
-    git_hash_latest=${git_hash_latest:0:7}
-    popd >/dev/null
+    # Custom fork: do not query upstream LukeZGD/Legacy-iOS-Kit for self-updates
+    git_hash_latest="$git_hash"
+    version_latest="$version_current"
+    return 0
 }
 
 version_update() {
-    select_yesno "Do you want to update now?" 1
-    if [[ $? != 1 ]]; then
-        log "User selected N, cannot continue. Exiting."
-        exit
-    fi
-    if [[ -d .git ]]; then
-        log "Running git reset..."
-        git reset --hard
-        log "Running git pull..."
-        git pull origin "$branch_current" --rebase
-        pushd "tmp$$" >/dev/null
-        log "Done! Please run the script again"
-        exit
-    fi
-    pushd "tmp$$" >/dev/null
-    log "Downloading..."
-    git clone --filter=blob:none "https://github.com/LukeZGD/Legacy-iOS-Kit"
-    if [[ $? != 0 ]]; then
-        git clone "https://github.com/LukeZGD/Legacy-iOS-Kit"
-        if [[ $? != 0 ]]; then
-            local error_msg=$'* If you have not installed/updated git, please install git from your package manager.'
-            if [[ $platform == "macos" ]]; then
-                error_msg+=$'\n* On macOS, you may just need to install Xcode Command Line Tools with this command: xcode-select --install'
-                error_msg+=$'\n* If the above command does not work, try this: sudo xcode-select --reset'
-                xcode-select --install
-            fi
-            error "git clone failed. Please run the script again" "$error_msg"
-        fi
-    fi
-    popd >/dev/null
-    log "Updating..."
-    rm -rf bin/ LICENSE README.md restore.sh
-    if [[ $device_sudoloop == 1 ]]; then
-        $sudo rm -rf resources/
-    fi
-    rm -rf resources/
-    mv tmp$$/Legacy-iOS-Kit/* tmp$$/Legacy-iOS-Kit/.git* .
-    pushd "tmp$$" >/dev/null
-    log "Done! Please run the script again"
-    exit
+    # Custom fork: refuse to overwrite custom restore.sh/bin/resources with upstream files
+    warn "Auto-update is disabled in this custom build (TRF2129/Legacy-iOS-Kit-atv3) so custom Apple TV 3 and WSL fixes are not overwritten."
+    print "* To update with our latest fixes, pull from your custom repo: git pull origin main (TRF2129/Legacy-iOS-Kit-atv3)."
+    return 0
 }
 
 version_get() {
@@ -1442,7 +1392,7 @@ version_get() {
         log ".git directory and git_hash file not found, cannot determine version."
         if [[ $no_version_check != 1 ]]; then
             warn "Your copy of Legacy iOS Kit is downloaded incorrectly. Do not use the \"Code\" button in GitHub."
-            print "* Please download Legacy iOS Kit using git clone or from GitHub releases: https://github.com/LukeZGD/Legacy-iOS-Kit/releases"
+            print "* For this custom build, clone or download from: https://github.com/TRF2129/Legacy-iOS-Kit-atv3"
         fi
     fi
     if [[ -n $commits_current ]]; then
@@ -1454,40 +1404,11 @@ version_get() {
 }
 
 version_check() {
-    if [[ $no_version_check == 1 && ! -e ../resources/new ]]; then
-        warn "No version check flag detected, update check is disabled and no support will be provided."
-        return
-    fi
-    pushd .. >/dev/null
-    version_update_check
-    if [[ -z $git_hash_latest || $git_hash_latest == "null" ]]; then
-        warn "Failed to check for updates. GitHub may be down or blocked by your network."
-    elif [[ $git_hash_latest != "$git_hash" ]]; then
-        if [[ -z $branch_current ]]; then
-            print "* Latest version: $version_latest ($git_hash_latest)"
-            print "* Please download/pull the latest version before proceeding."
-            version_update
-        elif [[ $branch_current != "main" ]]; then
-            if (( commits_current >= commits_latest )); then
-                warn "Current version differs from remote: $commits_latest ($git_hash_latest)"
-            else
-                print "* A newer version of Legacy iOS Kit is available."
-                print "* Current branch: $commits_current ($git_hash)"
-                print "* Latest branch:  $commits_latest ($git_hash_latest)"
-                print "* Please pull the latest version before proceeding."
-                version_update
-            fi
-        elif (( $(echo "$version_current" | cut -c 2- | sed -e 's/\.//g') >= $(echo "$version_latest" | cut -c 2- | sed -e 's/\.//g') )); then
-            warn "Current version differs from remote: $version_latest ($git_hash_latest)"
-        else
-            print "* A newer version of Legacy iOS Kit is available."
-            print "* Current version: $version_current ($git_hash)"
-            print "* Latest version:  $version_latest ($git_hash_latest)"
-            print "* Please download/pull the latest version before proceeding."
-            version_update
-        fi
-    fi
-    popd >/dev/null
+    # Custom fork: skip upstream release update check entirely (compares against LukeZGD main and overwrites custom files)
+    git_hash_latest="$git_hash"
+    version_latest="$version_current"
+    log "Custom build (TRF2129/Legacy-iOS-Kit-atv3): upstream auto-update disabled so your custom fixes are kept."
+    return 0
 }
 
 device_entry() {
@@ -12100,11 +12021,7 @@ menu_miscutilities() {
             menu_items+=("Create Custom IPSW")
         fi
         menu_items+=("IPSW Downloader" "Manage Plumesign Accounts")
-        if [[ $branch_current == "main" ]]; then
-            menu_items+=("Switch to test branch")
-        else
-            menu_items+=("Switch to main branch")
-        fi
+        # Custom fork: branch switch menu hidden so upstream test/main branches cannot overwrite custom files
         menu_items+=("(Re-)Install Dependencies" "Go Back")
         print " > Main Menu > Misc Utilities"
         input "Select an option:"
@@ -12150,26 +12067,7 @@ menu_miscutilities() {
             ;;
             "Pair Device" ) device_pair;;
             "Switch to"* )
-                local branch_switch="main"
-                if [[ $branch_current == "main" ]]; then
-                    branch_switch="test"
-                    warn "This will switch the current branch to the test branch."
-                    print "* The test branch may contain changes that are not yet available in the main branch."
-                    print "* Changes in this branch are intended for public testing and may contain unfinished features or bugs."
-                fi
-                select_yesno "Do you want to switch to the $branch_switch branch?" 0
-                if [[ $? != 0 ]]; then
-                    pushd .. >/dev/null
-                    if [[ ! -d .git ]]; then
-                        error ".git directory not found."
-                    fi
-                    git fetch origin
-                    git checkout "$branch_switch"
-                    git pull origin "$branch_switch" --rebase
-                    popd >/dev/null
-                    log "Branch switch complete. Please run the script again."
-                    exit
-                fi
+                warn "Branch switching is disabled in this custom build so custom fixes are not overwritten."
             ;;
             "Deactivate Device" ) device_deactivate;;
             "IPSW Downloader" ) menu_ipsw_downloader misc;;

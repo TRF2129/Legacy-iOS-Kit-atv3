@@ -40,6 +40,13 @@
 - [Data Management](https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/Data-Management) - Backup and restore, mount device, erase all content and settings
 - [Misc Utilities](https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/Misc-Utilities) - Pair device, export data and battery info, shutdown/restart device, and more
 
+## Updates for this custom fork
+- **Automatic upstream self-update and branch switching are disabled** in `restore.sh`. The stock script's update check compares against upstream `LukeZGD/Legacy-iOS-Kit` and would overwrite `restore.sh`, `bin/`, and `resources/` (losing the Apple TV 3 fixes, WSL support, and patched `pwnedDFU` binary).
+- To update to our latest fixes on your machine, pull manually from **your** repo (`TRF2129/Legacy-iOS-Kit-atv3`) on `main`:
+  ```bash
+  git pull origin main
+  ```
+
 ## Running on WSL (Windows Subsystem for Linux)
 - Legacy iOS Kit can run inside WSL 2 and automatically pass through the Apple device plugged into Windows.
 - Requires **usbipd-win** on Windows (install with `winget install --interactive --exact dorssel.usbipd-win`) and a WSL 2 kernel with USB/IP support (run `wsl --update` if needed).
