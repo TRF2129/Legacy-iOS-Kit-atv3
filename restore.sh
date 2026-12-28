@@ -59,7 +59,6 @@ exit_message() {
 }
 
 clean() {
-    device_usb_release
     exit_message
     kill $httpserver_pid $iproxy_pid $anisette_pid $sshfs_pid $wsl_usb_pid 2>/dev/null
     popd &>/dev/null
@@ -2519,110 +2518,20 @@ device_sshpass() {
     ssh+="$ssh2"
 }
 
-device_usb_owner_init() {
-    [[ $platform == "linux" && $device_type == "AppleTV3,2" && $device_argmode != "none" ]] || return 0
-    device_usb_exclusive=1
-    if [[ $device_disable_usbmuxd == 1 ]]; then
-        error "AppleTV3,2 USB ownership requires usbmuxd for the SSH ramdisk. Do not use --disable-usbmuxd."
-    fi
-    log "USB ownership: this Kit instance will control helper startup until the operation ends."
-    print "* Close other iOS device tools; unrelated root processes cannot be excluded by this script."
-    device_usb_stop_helpers
-}
-
-device_usb_stop_helpers() {
-    [[ $device_usb_exclusive == 1 ]] || return 0
-    if [[ -n $iproxy_pid ]]; then
-        kill "$iproxy_pid" 2>/dev/null
-        wait "$iproxy_pid" 2>/dev/null
-        iproxy_pid=
-    fi
-    if [[ -n $device_usbmuxd_pid ]]; then
-        kill "$device_usbmuxd_pid" 2>/dev/null
-        wait "$device_usbmuxd_pid" 2>/dev/null
-        device_usbmuxd_pid=
-    fi
-    if [[ $(command -v systemctl) ]]; then
-        $sudo systemctl stop usbmuxd 2>/dev/null
-    elif [[ $(command -v rc-service) ]]; then
-        $sudo rc-service usbmuxd stop 2>/dev/null
-    else
-        $sudo killall usbmuxd 2>/dev/null
-    fi
-    # Do not kill unrelated iproxy processes by name. Detect and report them instead.
-    local conflict
-    conflict="$(pgrep -a -f '(^|/)iproxy([[:space:]]|$)' 2>/dev/null || true)"
-    if [[ -n $conflict ]]; then
-        error "Another iproxy process is still running. Close it before using AppleTV3,2." "$conflict"
-    fi
-    device_usb_helpers_stopped=1
-}
-
-device_usb_acquire_ssh() {
-    [[ $device_usb_exclusive == 1 ]] || return 0
-    if [[ $device_usb_helpers_stopped == 1 ]]; then
-        log "USB ownership: starting the single Kit-owned usbmuxd for SSH."
-        if [[ $use_doas == 1 ]]; then
-            doas "$dir/usbmuxd" -f {device_lock_fd}>&- >../saved/usbmuxd.log 2>&1 &
-        else
-            $sudo "$dir/usbmuxd" -f {device_lock_fd}>&- >../saved/usbmuxd.log 2>&1 &
-        fi
-        device_usbmuxd_pid=$!
-        device_usb_helpers_stopped=
-        sleep 1
-        if ! kill -0 "$device_usbmuxd_pid" 2>/dev/null; then
-            error "Kit-owned usbmuxd exited before SSH startup. See saved/usbmuxd.log."
-        fi
-    fi
-}
-
-device_usb_release() {
-    # Always release the Kit instance lock, including non-AppleTV runs.
-    trap - EXIT
-    if [[ -n $device_lock_fd ]]; then
-        flock -u "$device_lock_fd"
-        exec {device_lock_fd}>&-
-        device_lock_fd=
-    fi
-    [[ $device_usb_exclusive == 1 ]] || return 0
-    # Prevent recursive clean -> release -> clean calls during EXIT traps.
-    device_usb_exclusive=
-    device_usb_helpers_stopped=
-    if [[ -n $iproxy_pid ]]; then
-        kill "$iproxy_pid" 2>/dev/null
-        wait "$iproxy_pid" 2>/dev/null
-        iproxy_pid=
-    fi
-    if [[ -n $device_usbmuxd_pid ]]; then
-        kill "$device_usbmuxd_pid" 2>/dev/null
-        wait "$device_usbmuxd_pid" 2>/dev/null
-        device_usbmuxd_pid=
-    fi
-    if [[ $(command -v systemctl) ]]; then
-        $sudo systemctl restart usbmuxd 2>/dev/null
-    elif [[ $(command -v rc-service) ]]; then
-        $sudo rc-service usbmuxd restart 2>/dev/null
-    fi
-}
-
 device_iproxy() {
     if [[ $device_mode == "none" ]]; then
         return
     fi
-    device_usb_acquire_ssh || return
-    if [[ -n $iproxy_pid ]] && kill -0 $iproxy_pid 2>/dev/null; then
-        return
-    fi
     local port=22
     log "Running iproxy for SSH..."
-    if [[ -n ${2:-} ]]; then
+    if [[ -n $2 ]]; then
         port=$2
     fi
-    if [[ ${1:-} == "no-logging" && $debug_mode != 1 ]]; then
-        "$dir/iproxy" $ssh_port $port -s 127.0.0.1 {device_lock_fd}>&- >/dev/null &
+    if [[ $1 == "no-logging" && $debug_mode != 1 ]]; then
+        "$dir/iproxy" $ssh_port $port -s 127.0.0.1 >/dev/null &
         iproxy_pid=$!
     else
-        "$dir/iproxy" $ssh_port $port -s 127.0.0.1 {device_lock_fd}>&- &
+        "$dir/iproxy" $ssh_port $port -s 127.0.0.1 &
         iproxy_pid=$!
     fi
     log "iproxy PID: $iproxy_pid"
@@ -2649,12 +2558,7 @@ device_wait_sshrd() {
                 warn "iproxy process exited - restarting iproxy automatically..."
                 device_iproxy $iproxy_args
             fi
-            if [[ $device_usb_exclusive == 1 ]]; then
-                if [[ -z $device_usbmuxd_pid ]] || ! kill -0 "$device_usbmuxd_pid" 2>/dev/null; then
-                    warn "Kit-owned usbmuxd exited; refusing an untracked replacement."
-                    error "USB helper ownership was lost. Restart the operation from clean DFU."
-                fi
-            elif [[ $device_disable_usbmuxd != 1 && ! -e ../resources/new && -x "$dir/usbmuxd" ]] && ! pgrep -f "$dir/usbmuxd" >/dev/null; then
+            if [[ $device_disable_usbmuxd != 1 && ! -e ../resources/new && -x "$dir/usbmuxd" ]] && ! pgrep -f "$dir/usbmuxd" >/dev/null; then
                 warn "usbmuxd process died - restarting it automatically..."
                 $sudo -b "$dir/usbmuxd" -pf &>>../saved/usbmuxd.log
                 sleep 2
@@ -14190,11 +14094,6 @@ main() {
     version_check
 
     device_get_info
-    if [[ $platform == "linux" && $device_type == "AppleTV3,2" && $device_argmode != "none" ]]; then
-        # Replace generic daemon cleanup before this run stops/starts any helper.
-        trap "clean" EXIT
-        device_usb_owner_init
-    fi
     mkdir -p ../saved/baseband ../saved/$device_type ../saved/shsh
 
     mode=
@@ -14349,17 +14248,6 @@ if [[ $main_argmode == "device_justboot" && -z $device_rd_build ]]; then
     error "Just Boot (--just-boot) requires specifying build ID (--build-id=<id>)"
 elif [[ $main_argmode == "device_justboot" && $device_type == "iPod4,1" && $device_rd_build == "11D257" ]]; then
     main_argmode="device_justboot_specialios7"
-fi
-
-device_lock_fd=
-device_lock_file="$(cd "$(dirname "$0")" && pwd)/saved/.legacy-ios-kit.lock"
-if [[ $device_argmode != "none" ]]; then
-    mkdir -p "$(dirname "$device_lock_file")"
-    exec {device_lock_fd}>"$device_lock_file"
-    if ! flock -n "$device_lock_fd"; then
-        echo "[Error] Another Legacy iOS Kit instance owns the device session. Close it before continuing."
-        exit 1
-    fi
 fi
 
 trap "clean" EXIT
