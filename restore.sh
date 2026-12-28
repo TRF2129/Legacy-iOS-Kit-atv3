@@ -3161,8 +3161,9 @@ device_enter_mode() {
             fi
             if [[ $tool == "gaster" ]]; then
                 if [[ $device_use_gaster == 1 && $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
-                    print ">>> [ACTION] When 'Stage: PATCH' appears, unplug the micro-USB cable for 3 seconds and plug it back in."
-                    print "* This is the documented Linux checkm8 workaround; the attempt is bounded to 120 seconds."
+                    print ">>> [ACTION] After any 'ret: true', gaster resets the TV and prints 'Waiting for the USB handle'."
+                    print "* If 'Found the USB handle' does not appear within 5 seconds, unplug micro-USB for 3 seconds and reconnect."
+                    print "* Repeat after later stage resets if it waits again. This attempt is bounded to 120 seconds."
                     timeout 120 $gaster pwn
                     tool_pwned=$?
                     if [[ $tool_pwned == 124 ]]; then
