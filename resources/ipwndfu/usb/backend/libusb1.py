@@ -601,7 +601,11 @@ class _Device(_objfinalizer.AutoFinalizedObject):
     def __init__(self, devid):
         self.devid = _lib.libusb_ref_device(devid)
     def _finalize_object(self):
-        _lib.libusb_unref_device(self.devid)
+        # Do NOT unref on GC finalize: libusb_close/libusb_exit on the last
+        # open handle already unrefs the device. Unrefing again here would
+        # dereference a freed libusb_device and segfault the process during
+        # interpreter shutdown (seen on Linux after exploit timeouts).
+        pass
 
 # wrap a descriptor and keep a reference to another object
 # Thanks to Thomas Reitmayr.

