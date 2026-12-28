@@ -3115,13 +3115,13 @@ device_enter_mode() {
             # Require a fresh identity query before running checkm8.
             if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
                 local dfu_identity="$(timeout 3 $irecovery -q 2>/dev/null)"
-                if [[ $dfu_identity != *"MODE: DFU"* || $dfu_identity != *"SRTG: iBoot-1458.2]"* ]]; then
+                if [[ $dfu_identity != *"MODE: DFU"* || $dfu_identity != *"SRTG: iBoot-1458.2"* ]]; then
                     warn "AppleTV3,2 is not in SecureROM DFU (iBoot-1458.2); starting the Apple TV DFU helper..."
                     device_mode=
                     device_dfuhelper
                     dfu_identity="$(timeout 3 $irecovery -q 2>/dev/null)"
                 fi
-                if [[ $dfu_identity != *"MODE: DFU"* || $dfu_identity != *"SRTG: iBoot-1458.2]"* ]]; then
+                if [[ $dfu_identity != *"MODE: DFU"* || $dfu_identity != *"SRTG: iBoot-1458.2"* ]]; then
                     error "AppleTV3,2 is not in SecureROM DFU mode (iBoot-1458.2). Re-enter DFU and try again." "$dfu_identity"
                 fi
                 logt "Confirmed SecureROM DFU: $dfu_identity"
