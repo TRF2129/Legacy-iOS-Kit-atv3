@@ -136,6 +136,7 @@ List of options:
     --no-device               Enable no device mode
     --old-menu                Use the old menus with number select and y/n
     --pwn                     Pwn the connected device
+    --pwn-gaster              Test bounded gaster pwning (AppleTV3,2 Linux)
     --wsl-busid=<busid>       Specify usbipd busid of device on Windows to connect to in WSL
     --skip-verify             Skip verification checks for IPSW selection
     --sshrd                   Enter SSH ramdisk mode
@@ -3121,7 +3122,9 @@ device_enter_mode() {
             fi
 
             tool="gaster"
-            if [[ $device_proc == 4 ]]; then
+            if [[ $device_use_gaster == 1 && $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
+                tool="gaster"
+            elif [[ $device_proc == 4 ]]; then
                 tool="primepwn"
                 if [[ $platform == "macos" && $device_type != "iPod2,1" ]]; then
                     tool="ipwnder_lite"
@@ -3157,10 +3160,20 @@ device_enter_mode() {
                 print "* If pwning stalls, use kDFU from a jailbroken device, checkm8-a5 on external hardware, or restore to a signed version."
             fi
             if [[ $tool == "gaster" ]]; then
-                $wsl_to $gaster pwn
-                tool_pwned=$?
+                if [[ $device_use_gaster == 1 && $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
+                    print ">>> [ACTION] When 'Stage: PATCH' appears, unplug the micro-USB cable for 3 seconds and plug it back in."
+                    print "* This is the documented Linux checkm8 workaround; the attempt is bounded to 120 seconds."
+                    timeout 120 $gaster pwn
+                    tool_pwned=$?
+                    if [[ $tool_pwned == 124 ]]; then
+                        warn "Bounded gaster attempt timed out after 120s; no pwned DFU was confirmed."
+                    fi
+                else
+                    $wsl_to $gaster pwn
+                    tool_pwned=$?
+                fi
                 log "gaster reset"
-                $gaster reset
+                timeout 10 $gaster reset 2>/dev/null
             elif [[ $tool == "a6meowing" ]]; then
                 $wsl_to $a6meowing
                 tool_pwned=$?
@@ -3199,18 +3212,19 @@ device_enter_mode() {
             local idi_output=""
             device_pwnd=
             irec_pwned=0
-            while (( pwnd_wait < 20 )); do
-                idi_output="$($irecovery -q 2>/dev/null)"
+            local pwnd_started=$SECONDS
+            while (( SECONDS - pwnd_started < 20 )); do
+                idi_output="$(timeout 2 $irecovery -q 2>/dev/null)"
                 device_pwnd="$(echo "$idi_output" | awk '/^PWND/ {print $2}')"
                 irec_pwned=$(echo "$idi_output" | grep -c "PWND")
                 if [[ -n $device_pwnd ]]; then
                     break
                 fi
                 if (( pwnd_wait % 5 == 0 )); then
-                    logt "Waiting for pwned DFU serial via irecovery... ${pwnd_wait}s/20s"
+                    logt "Waiting for pwned DFU serial via irecovery... $((SECONDS - pwnd_started))s/20s elapsed"
                 fi
                 sleep 1
-                ((pwnd_wait++))
+                pwnd_wait=$((SECONDS - pwnd_started))
             done
             if [[ -z $device_pwnd && $device_proc == 6 ]]; then
                 local idi_srtg="$(echo "$idi_output" | awk '/^SRTG/ {print $2}')"
@@ -14143,6 +14157,7 @@ for i in "$@"; do
         "--just-boot"       ) main_argmode="device_justboot";;
         "--kdfu"            ) main_argmode="kdfu";;
         "--pwn"             ) main_argmode="pwned-ibss";;
+        "--pwn-gaster"       ) device_use_gaster=1; main_argmode="pwned-ibss";;
         "--sshrd"           ) main_argmode="device_enter_ramdisk";;
         "--sshrd-menu"      ) device_argmode="entry"; main_argmode="device_enter_ramdisk_menu";;
 
