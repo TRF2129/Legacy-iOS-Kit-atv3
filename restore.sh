@@ -3227,10 +3227,14 @@ device_enter_mode() {
                 fi
             elif [[ $device_proc == 6 ]]; then
                 device_srtg="$(echo "$idi_output" | awk '/^SRTG/ {print $2}')"
-                if [[ -n $idi_output && $device_srtg != "iBoot"* ]]; then
+                # AppleTV2/3 report SRTG=N/A in plain Recovery mode too (unlike other
+                # devices, see the check above), so SRTG=N/A alone does NOT mean "already
+                # in pwned iBSS". Only pass through when pwning actually succeeded this
+                # time, or a pwned iBSS was sent earlier in this run (device_ibss_sent).
+                if [[ -n $idi_output && $device_srtg != "iBoot"* && ( $tool_pwned == 0 || $device_ibss_sent == 1 ) ]]; then
                     logt "Device already in pwned iBSS mode (SRTG=${device_srtg:-none}). Continuing..."
                 else
-                    logt "PWND not found and tool exit code=$tool_pwned (tool output above has details)."
+                    logt "PWND not found and pwning tool exited with code $tool_pwned (tool output above has details)."
                     device_pwnerror
                 fi
             else
@@ -3298,6 +3302,7 @@ device_send_unpacked_ibss() {
         error "Failed to send iBSS after retries. Your device has likely failed to enter PWNED DFU mode." \
               "* You might need to exit DFU and (re-)enter PWNED DFU mode before retrying."
     fi
+    device_ibss_sent=1
     logt "iBSS sent successfully. Waiting up to 15s for device to boot into pwned iBSS..."
     local idi_output=""
     local qwait=0
