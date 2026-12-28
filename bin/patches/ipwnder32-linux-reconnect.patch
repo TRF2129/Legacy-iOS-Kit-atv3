@@ -348,7 +348,7 @@ index bde417f..d8f3855 100755
          char *end = NULL;
          uint64_t ecid = strtoull(argv[argc - 1], &end, 0);
 diff --git a/usb.c b/usb.c
-index 491e1b3..7d66f3f 100755
+index 491e1b3..1d9c5b3 100755
 --- a/usb.c
 +++ b/usb.c
 @@ -3,7 +3,11 @@
@@ -447,18 +447,68 @@ index 491e1b3..7d66f3f 100755
  void usb_init() {
      libusb_init(&usb_context);
  }
-@@ -100,93 +175,138 @@ int usb_is_dfu(usb_device_t device) {
+@@ -100,93 +175,188 @@ int usb_is_dfu(usb_device_t device) {
      return device->mode == DFU_MODE;
  }
  
 -usb_device_t usb_get_device_handle() {
-+usb_device_t usb_get_device_handle_ex(int read_serial, int claim_interface) {
-     int ret;
+-    int ret;
 -    usb_device_t device = malloc(sizeof(struct usb_device_t));
 -    if(!device) {
 -        return NULL;
--    }
++static int usb_read_serial_8947(libusb_device_handle* handle, uint8_t index, unsigned char* out, size_t out_size) {
++    unsigned char descriptor[255];
++    uint16_t langid = 0x0409;
++    int last_error = LIBUSB_ERROR_TIMEOUT;
++    if(!handle || !out || out_size < 2 || index == 0) return LIBUSB_ERROR_INVALID_PARAM;
++    out[0] = '\0';
++    // Match PyUSB two-stage reads and retry on the same handle.
++    for(int attempt = 1; attempt <= 3; attempt++) {
++        memset(descriptor, 0, sizeof(descriptor));
++        int ret = libusb_control_transfer(handle, LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_STANDARD | LIBUSB_RECIPIENT_DEVICE,
++            LIBUSB_REQUEST_GET_DESCRIPTOR, (LIBUSB_DT_STRING << 8) | 0, 0, descriptor, 4, 1000);
++        if(ret >= 4 && descriptor[1] == LIBUSB_DT_STRING && descriptor[0] >= 4) {
++            langid = descriptor[2] | ((uint16_t)descriptor[3] << 8);
++            last_error = 0;
++            break;
++        }
++        last_error = ret < 0 ? ret : LIBUSB_ERROR_IO;
++        char msg[180];
++        snprintf(msg, sizeof(msg), "Serial language descriptor attempt %d/3 failed: ret=%d (%s).", attempt, last_error,
++            last_error < 0 ? libusb_error_name(last_error) : "invalid descriptor");
++        usb_log_ts(msg);
++        if(last_error == LIBUSB_ERROR_NO_DEVICE || last_error == LIBUSB_ERROR_NOT_FOUND) return last_error;
++        usleep(100000);
+     }
 -    memset(device, '\x00', sizeof(struct usb_device_t));
++    if(last_error != 0) return last_error;
++    for(int attempt = 1; attempt <= 3; attempt++) {
++        memset(descriptor, 0, sizeof(descriptor));
++        int ret = libusb_control_transfer(handle, LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_STANDARD | LIBUSB_RECIPIENT_DEVICE,
++            LIBUSB_REQUEST_GET_DESCRIPTOR, (LIBUSB_DT_STRING << 8) | index, langid, descriptor, sizeof(descriptor), 1000);
++        if(ret >= 2 && descriptor[1] == LIBUSB_DT_STRING && descriptor[0] >= 2 && descriptor[0] <= ret) {
++            size_t chars = (descriptor[0] - 2) / 2;
++            if(chars >= out_size) chars = out_size - 1;
++            for(size_t i = 0; i < chars; i++) {
++                uint16_t ch = descriptor[2 + i * 2] | ((uint16_t)descriptor[3 + i * 2] << 8);
++                out[i] = ch < 0x80 ? (unsigned char)ch : '?';
++            }
++            out[chars] = '\0';
++            return (int)chars;
++        }
++        last_error = ret < 0 ? ret : LIBUSB_ERROR_IO;
++        char msg[180];
++        snprintf(msg, sizeof(msg), "Serial string descriptor attempt %d/3 failed: ret=%d (%s).", attempt, last_error,
++            last_error < 0 ? libusb_error_name(last_error) : "invalid descriptor");
++        usb_log_ts(msg);
++        if(last_error == LIBUSB_ERROR_NO_DEVICE || last_error == LIBUSB_ERROR_NOT_FOUND) return last_error;
++        usleep(100000);
++    }
++    return last_error;
++}
++
++usb_device_t usb_get_device_handle_ex(int read_serial, int claim_interface) {
++    int ret;
      libusb_device **list = NULL;
      struct libusb_device_descriptor desc;
 +    usb_last_err[0] = '\0';
@@ -495,9 +545,9 @@ index 491e1b3..7d66f3f 100755
 +            device->claimed_interface = -1;
 +            if(read_serial) {
 +                libusb_set_auto_detach_kernel_driver(device->handle, 1);
-+                int sret = libusb_get_string_descriptor_ascii(device->handle, desc.iSerialNumber, device->serial, 255);
++                int sret = usb_read_serial_8947(device->handle, desc.iSerialNumber, device->serial, sizeof(device->serial));
 +                if(sret <= 0 || device->serial[0] == '\0') {
-+                    snprintf(usb_last_err, sizeof(usb_last_err), "Apple device found on bus but serial string read failed: ret=%d (%s)", sret, libusb_error_name(sret));
++                    snprintf(usb_last_err, sizeof(usb_last_err), "Apple device found on bus but serial string read failed: ret=%d (%s)", sret, sret < 0 ? libusb_error_name(sret) : "empty descriptor");
 +                    libusb_close(device->handle);
 +                    free(device);
 +                    continue;
@@ -644,7 +694,7 @@ index 491e1b3..7d66f3f 100755
      return ret;
  }
  
-@@ -363,20 +483,25 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
+@@ -363,20 +533,25 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
  }
  
  usb_device_t usb_reconnect(usb_device_t device, float wait) {
