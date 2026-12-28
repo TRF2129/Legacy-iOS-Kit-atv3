@@ -3161,9 +3161,9 @@ device_enter_mode() {
             fi
             if [[ $tool == "gaster" ]]; then
                 if [[ $device_use_gaster == 1 && $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
-                    print ">>> [ACTION] After any 'ret: true', gaster resets the TV and prints 'Waiting for the USB handle'."
-                    print "* If 'Found the USB handle' does not appear within 5 seconds, unplug micro-USB for 3 seconds and reconnect."
-                    print "* Repeat after later stage resets if it waits again. This attempt is bounded to 120 seconds."
+                    print "* Let gaster reset and re-enumerate the TV itself after each stage; do not unplug after every 'ret: true'."
+                    print ">>> [ACTION] Only if 'Waiting for the USB handle' persists without 'Found the USB handle' for 5 seconds, unplug micro-USB for 3 seconds and reconnect."
+                    print "* This attempt is bounded to 120 seconds. ret:true is not proof of pwning; the serial PWND marker is checked afterward."
                     timeout 120 $gaster pwn
                     tool_pwned=$?
                     if [[ $tool_pwned == 124 ]]; then
@@ -3208,7 +3208,9 @@ device_enter_mode() {
                 fi
             fi
             logt "Pwning tool ($tool) exited with code $tool_pwned. Checking device USB mode..."
-            # Poll up to 20s for PWND serial after payload execution / USB re-enumeration
+            # Poll up to 20s for PWND serial after payload execution / USB re-enumeration.
+            # Keep the complete response: bundled gaster and its payload may use different
+            # marker names, and parsing only the second field can hide that distinction.
             local pwnd_wait=0
             local idi_output=""
             device_pwnd=
@@ -3216,6 +3218,9 @@ device_enter_mode() {
             local pwnd_started=$SECONDS
             while (( SECONDS - pwnd_started < 20 )); do
                 idi_output="$(timeout 2 $irecovery -q 2>/dev/null)"
+                if [[ -n $idi_output ]]; then
+                    logt "Device query response: $idi_output"
+                fi
                 device_pwnd="$(echo "$idi_output" | awk '/^PWND/ {print $2}')"
                 irec_pwned=$(echo "$idi_output" | grep -c "PWND")
                 if [[ -n $device_pwnd ]]; then
