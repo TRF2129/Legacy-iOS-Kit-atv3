@@ -41,8 +41,10 @@ def libusb1_async_ctrl_transfer(device, bmRequestType, bRequest, wValue, wIndex,
   transfer_ptr = libusb1_create_ctrl_transfer(device, request, request_timeout)
   assert usb.backend.libusb1._lib.libusb_submit_transfer(transfer_ptr) == 0
 
-  while time.time() - start < timeout / 1000.0:
-    pass
+  # Let the setup URB complete on high-speed USB before cancelling (host-specific
+  # fix: cancelling immediately after submit can drop the exploit setup packet
+  # before it ever reaches DFU on this machine).
+  time.sleep(0.001)
 
   # Prototype of libusb_cancel_transfer is missing from pyusb
   usb.backend.libusb1._lib.libusb_cancel_transfer.argtypes = [ctypes.POINTER(usb.backend.libusb1._libusb_transfer)]
