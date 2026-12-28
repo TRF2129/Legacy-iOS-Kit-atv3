@@ -3128,7 +3128,7 @@ device_enter_mode() {
                 if [[ $device_type == "AppleTV3,2" && $platform == "linux" && -n $(command -v python3) && -s ../resources/ipwndfu/checkm8.py ]]; then
                     logt "Running official axi0mX ipwndfu (Python) for AppleTV3,2 (exact iBoot-1458.2 reference exploit)..."
                     print "* Official ipwndfu now handles pwned DFU for AppleTV3,2 on Linux, with timestamped console output."
-                    PYTHONPATH=../resources/ipwndfu $sudo python3 ../resources/ipwndfu/checkm8.py
+                    $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
                     tool_pwned=$?
                     if [[ $tool_pwned != 0 ]]; then
                         warn "Official ipwndfu failed (code $tool_pwned). Falling back to C pwnedDFU..."
