@@ -3125,15 +3125,25 @@ device_enter_mode() {
                 $primepwn
                 tool_pwned=$?
             elif [[ $tool == "ipwnder" ]]; then
-                logt "Running pwning tool (ipwnder -p). Live console stream is ON (no silent output capture)."
-                if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
-                    print "* AppleTV3,2: running pwnedDFU as root (required for raw USB/hub reset on Linux)."
-                    print "* Watch '[usb HH:MM:SS]' lines for reset, enumeration status, and explicit replug/timeout actions."
+                if [[ $device_type == "AppleTV3,2" && $platform == "linux" && -n $(command -v python3) && -s ../resources/ipwndfu/checkm8.py ]]; then
+                    logt "Running official axi0mX ipwndfu (Python) for AppleTV3,2 (exact iBoot-1458.2 reference exploit)..."
+                    print "* Official ipwndfu now handles pwned DFU for AppleTV3,2 on Linux, with timestamped console output."
+                    PYTHONPATH=../resources/ipwndfu $sudo python3 ../resources/ipwndfu/checkm8.py
+                    tool_pwned=$?
+                    if [[ $tool_pwned != 0 ]]; then
+                        warn "Official ipwndfu failed (code $tool_pwned). Falling back to C pwnedDFU..."
+                        $wsl_to $sudo "$dir/pwnedDFU" -p
+                        tool_pwned=$?
+                    fi
+                elif [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
+                    logt "Running pwning tool (pwnedDFU -p) as root on Linux for AppleTV3,2."
                     $wsl_to $sudo "$dir/pwnedDFU" -p
+                    tool_pwned=$?
                 else
+                    logt "Running pwning tool ($ipwnder -p). Live console stream is ON."
                     $wsl_to $ipwnder -p
+                    tool_pwned=$?
                 fi
-                tool_pwned=$?
             fi
             logt "Pwning tool ($tool) exited with code $tool_pwned. Checking device USB mode..."
             # Poll up to 20s for PWND serial after payload execution / USB re-enumeration
