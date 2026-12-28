@@ -3132,15 +3132,30 @@ device_enter_mode() {
                 tool_pwned=$?
             fi
             logt "Pwning tool ($tool) exited with code $tool_pwned. Checking device USB mode..."
-            sleep 1
-
-            logt "Querying device with irecovery -q..."
-            local idi_output="$($irecovery -q)"
-            irec_pwned=$(echo "$idi_output" | grep -c "PWND")
-            device_pwnd="$(echo "$idi_output" | awk '/^PWND/ {print $2}')"
-            # irec_pwned is instances of "PWND" in serial, must be 1
-            # tool_pwned is error code of pwning tool, must be 0
-            if [[ $irec_pwned != 1 && $tool_pwned != 0 ]]; then
+            # Poll up to 20s for PWND serial after payload execution / USB re-enumeration
+            local pwnd_wait=0
+            local idi_output=""
+            device_pwnd=
+            irec_pwned=0
+            while (( pwnd_wait < 20 )); do
+                idi_output="$($irecovery -q 2>/dev/null)"
+                device_pwnd="$(echo "$idi_output" | awk '/^PWND/ {print $2}')"
+                irec_pwned=$(echo "$idi_output" | grep -c "PWND")
+                if [[ -n $device_pwnd ]]; then
+                    break
+                fi
+                if (( pwnd_wait % 5 == 0 )); then
+                    logt "Waiting for pwned DFU serial via irecovery... ${pwnd_wait}s/20s"
+                fi
+                sleep 1
+                ((pwnd_wait++))
+            done
+            if [[ -z $device_pwnd && $device_proc == 6 ]]; then
+                local idi_srtg="$(echo "$idi_output" | awk '/^SRTG/ {print $2}')"
+                logt "PWND string not in serial (SRTG=${idi_srtg:-none}); checking if already in pwned iBSS..."
+            fi
+            # tool_pwned is error code of pwning tool (0 for success)
+            if [[ $irec_pwned != 1 && -z $device_pwnd && $device_proc != 6 && $tool_pwned != 0 ]]; then
                 device_pwnerror
             fi
             if [[ -n $device_pwnd ]]; then
@@ -3148,13 +3163,14 @@ device_enter_mode() {
                 if [[ $device_proc == 6 ]]; then
                     logt "Next step: Sending patched iBSS to device (device_send_unpacked_ibss)..."
                     device_send_unpacked_ibss
-                    logt "iBSS step complete."
+                    logt "iBSS step complete. Continuing normal script flow..."
                 fi
             elif [[ $device_proc == 6 ]]; then
                 device_srtg="$(echo "$idi_output" | awk '/^SRTG/ {print $2}')"
-                if [[ $device_srtg != "iBoot"* ]]; then
-                    log "Found device in pwned iBSS mode."
+                if [[ -n $idi_output && $device_srtg != "iBoot"* ]]; then
+                    logt "Device already in pwned iBSS mode (SRTG=${device_srtg:-none}). Continuing..."
                 else
+                    logt "PWND not found and tool exit code=$tool_pwned (tool output above has details)."
                     device_pwnerror
                 fi
             else
@@ -3198,12 +3214,20 @@ device_send_unpacked_ibss() {
         $primepwn pwnediBSS.dfu
         tool_pwned=$?
     elif [[ $device_proc == 6 ]]; then
-        log "gaster reset"
+        logt "Sending gaster USB reset before iBSS..."
         $gaster reset
-        sleep 1
-        log "Sending iBSS..."
-        $irecovery -f pwnediBSS.dfu
-        tool_pwned=$?
+        sleep 2
+        logt "Sending patched iBSS (with retries while USB re-enumerates)..."
+        local attempt=0
+        tool_pwned=1
+        while (( attempt < 20 )); do
+            $irecovery -f pwnediBSS.dfu
+            tool_pwned=$?
+            [[ $tool_pwned == 0 ]] && break
+            ((attempt++))
+            logt "iBSS send attempt $attempt failed (USB still enumerating?) - retrying in 1s..."
+            sleep 1
+        done
     else
         log "Sending unpacked iBSS..."
         $primepwn pwnediBSS
@@ -3211,12 +3235,21 @@ device_send_unpacked_ibss() {
     fi
     rm -f pwnediBSS
     if [[ $tool_pwned != 0 ]]; then
-        error "Failed to send iBSS. Your device has likely failed to enter PWNED DFU mode." \
+        error "Failed to send iBSS after retries. Your device has likely failed to enter PWNED DFU mode." \
               "* You might need to exit DFU and (re-)enter PWNED DFU mode before retrying."
     fi
-    sleep 1
-    log "Checking for device"
-    local idi_output="$($irecovery -q 2>&1)"
+    logt "iBSS sent successfully. Waiting up to 15s for device to boot into pwned iBSS..."
+    local idi_output=""
+    local qwait=0
+    while (( qwait < 15 )); do
+        idi_output="$($irecovery -q 2>&1)"
+        if [[ -n $idi_output && $idi_output != "ERROR"* ]]; then
+            break
+        fi
+        sleep 1
+        ((qwait++))
+    done
+    logt "Post-iBSS irecovery query returned after ${qwait}s."
     device_pwnd="$(echo "$idi_output" | awk '/^PWND/ {print $2}')"
     if [[ -z $device_pwnd && $idi_output != "ERROR"* ]]; then
         log "Device should now be in pwned iBSS mode."
@@ -8629,8 +8662,18 @@ device_ramdisk() {
     fi
     sleep 1
     if [[ $build_id != "7"* && $build_id != "8"* ]]; then
-        log "Sending iBEC..."
-        $irecovery -f iBEC
+        logt "Sending iBEC (with retries while device finishes entering Recovery)..."
+        local ibec_try=0
+        local ibec_ok=1
+        while (( ibec_try < 20 )); do
+            if $irecovery -f iBEC; then
+                ibec_ok=0
+                break
+            fi
+            ((ibec_try++))
+            sleep 1
+        done
+        [[ $ibec_ok != 0 ]] && warn "iBEC send had errors; continuing to device_find_mode Recovery check."
         if [[ $device_pwnrec == 1 ]]; then
             $irecovery -c "go"
             sleep 3
