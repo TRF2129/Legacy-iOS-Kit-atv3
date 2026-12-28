@@ -2959,7 +2959,11 @@ device_enter_mode() {
                 log "Running kloader"
                 $ssh -t -p $ssh_port root@127.0.0.1 "bash /tmp/kloaders"
                 if [[ $opt != "kloader_axi0mX" ]]; then
-                    print "* Unplug and replug your device now (or press home/power button)"
+                    if [[ $device_type == AppleTV* ]]; then
+                        print "* Unplug the micro-USB cable for a few seconds, then plug it back in."
+                    else
+                        print "* Unplug and replug your device now (or press home/power button)"
+                    fi
                 fi
             else
                 warn "Failed to connect to device via USB SSH."
@@ -2990,8 +2994,10 @@ device_enter_mode() {
             if [[ $ip == "127.0.0.1" ]]; then
                 port="-p $ssh_port"
             fi
-            while (( attempt <= attempts )); do
-                log "Finding device in kDFU mode... (Attempt $attempt of $attempts)"
+            # Poll with proper delays instead of 5 rapid checks; ~60s total window for replug + re-enumeration
+            local max_polls=$(( attempts * 24 ))
+            local prompt_every=$(( max_polls / 4 ))
+            while (( attempt <= max_polls )); do
                 if [[ $($irecovery -q 2>/dev/null | awk '/^MODE:/ {print $2}') == "DFU" ]]; then
                     device_in=1
                 fi
@@ -3001,15 +3007,24 @@ device_enter_mode() {
                     break
                 fi
                 if [[ $opt != "kloader_axi0mX" ]]; then
-                    print "* Unplug and replug your device now (or press home/power button)"
+                    if (( (attempt - 1) % prompt_every == 0 )); then
+                        if [[ $device_type == AppleTV* ]]; then
+                            print "* Waiting for kDFU device ($(( (attempt - 1) / 2 ))s) - unplug the micro-USB cable for a few seconds, then plug it back in."
+                        else
+                            print "* Waiting for kDFU device ($(( (attempt - 1) / 2 ))s) - unplug and replug your device now (or press home/power button)."
+                        fi
+                    fi
+                    sleep 0.5
                 else
                     print "* Keep the device plugged in"
                     $ssh -t $port root@$ip "bash /tmp/kloaders"
+                    sleep 1
                 fi
                 ((attempt++))
             done
-            if (( attempt > 5 )); then
+            if [[ $device_in != 1 ]]; then
                 error "Failed to find device in kDFU mode. Please run the script again" \
+                      "* Make sure the device is unplugged and replugged (micro-USB for Apple TV) and detected in DFU mode." \
                       "* You may also need to force restart the device before retrying."
             fi
             kill $iproxy_pid

@@ -1,0 +1,212 @@
+diff --git a/exploit.c b/exploit.c
+index bde417f..af0725b 100755
+--- a/exploit.c
++++ b/exploit.c
+@@ -409,24 +409,45 @@ usb_device_t checkm8_exploit(usb_device_t device) {
+     default_prog_cb(prog); // 98%
+ 
+ #ifndef __APPLE__
+-    debug("Unplug and replug the device now (at least 2 times)");
+-    sleep(6);
+-#endif
+-    
++    debug("wait for pwned DFU reconnect (unplug/replug if needed)");
++    fprintf(stderr, "\n[*] Device reset. If it does not reappear automatically, unplug and replug the USB cable.\n");
++    fprintf(stderr, "[*] Waiting up to 45 seconds for pwned DFU (PWND in serial number)...\n");
++    usb_close(device);
++    device = NULL;
++    for(int tries = 0; tries < 90; tries++) {
++        usb_device_t dev_now = usb_get_device_handle();
++        if(dev_now) {
++            if(usb_is_pwned_dfu(dev_now)) {
++                device = dev_now;
++                fprintf(stderr, "[*] Found pwned DFU device (%s).\n", dev_now->serial);
++                break;
++            }
++            if(tries == 0) {
++                fprintf(stderr, "[*] Found device in %s mode, waiting for PWND serial...\n", dev_now->serial);
++            }
++            usb_close(dev_now);
++        }
++        usleep(500000);
++    }
++    prog += 1;
++#else
+     debug("reconnect");
+     device = usb_reconnect(device, 1); prog += 1;
++#endif
+     default_prog_cb(prog); // 99%
+     
+     free(payload);
+     if(!device) {
+-        error("failed execute payload.");
++        error("failed execute payload (device did not appear in pwned DFU mode within timeout).");
+         return NULL;
+     }
++#ifdef __APPLE__
+     ret = usb_is_pwned_dfu(device); prog += 1;
+     if(!ret) {
+         error("exploit failed! device is \"NOT\" in pwned DFU mode.");
+         return NULL;
+     }
++#endif
+     
+     default_prog_cb(prog); // 100%
+     debug("device is now in pwned DFU mode");
+diff --git a/usb.c b/usb.c
+index 491e1b3..da4baa3 100755
+--- a/usb.c
++++ b/usb.c
+@@ -102,73 +102,75 @@ int usb_is_dfu(usb_device_t device) {
+ 
+ usb_device_t usb_get_device_handle() {
+     int ret;
+-    usb_device_t device = malloc(sizeof(struct usb_device_t));
+-    if(!device) {
+-        return NULL;
+-    }
+-    memset(device, '\x00', sizeof(struct usb_device_t));
+     libusb_device **list = NULL;
+     struct libusb_device_descriptor desc;
+     int count = libusb_get_device_list(usb_context, &list);
+-    libusb_device* usb_device = NULL;
+-    int found = 0;
++    if(count < 0) {
++        return NULL;
++    }
+     for(int i = 0; i < count; i++) {
+-        usb_device = list[i];
++        libusb_device* usb_device = list[i];
+         ret = libusb_get_device_descriptor(usb_device, &desc);
+         if(ret != 0) {
+-            return NULL;
++            continue;
+         }
+         if(desc.idVendor == APPLE_VID && (desc.idProduct == DFU_MODE || desc.idProduct == RECOVERY_MODE_1 || desc.idProduct == RECOVERY_MODE_2 || desc.idProduct == RECOVERY_MODE_3 || desc.idProduct == RECOVERY_MODE_4 || desc.idProduct == NORMAL_MODE)) {
+-            if(libusb_open(usb_device, &device->handle) != 0) continue;
+-            memset(device->serial, 0, sizeof(device->serial));
+-            libusb_get_string_descriptor_ascii(device->handle, desc.iSerialNumber, device->serial, 255);
++            usb_device_t device = calloc(1, sizeof(struct usb_device_t));
++            if(!device) {
++                break;
++            }
++            if(libusb_open(usb_device, &device->handle) != 0 || !device->handle) {
++                free(device);
++                continue;
++            }
++            libusb_set_auto_detach_kernel_driver(device->handle, 1);
++
++            int sret = -1;
++            for(int sr = 0; sr < 5 && sret < 0; sr++) {
++                sret = libusb_get_string_descriptor_ascii(device->handle, desc.iSerialNumber, device->serial, 255);
++                if(sret < 0) {
++                    usleep(100000);
++                }
++            }
++            if(sret <= 0 || device->serial[0] == '\0') {
++                libusb_close(device->handle);
++                free(device);
++                continue;
++            }
++
+             char *field = strstr((char *)device->serial, "ECID:");
+             if(selected_ecid && (!field || strtoull(field + 5, NULL, 16) != selected_ecid)) {
+                 libusb_close(device->handle);
+-                device->handle = NULL;
++                free(device);
+                 continue;
+             }
+-            found = 1;
+-            break;
++
++            device->mode = desc.idProduct;
++            libusb_set_configuration(device->handle, 1);
++            int claimed = 0;
++            if(device->mode > RECOVERY_MODE_2) {
++                if(libusb_claim_interface(device->handle, 1) == 0) {
++                    libusb_set_interface_alt_setting(device->handle, 1, 1);
++                    claimed = 1;
++                }
++            }
++            else {
++                if(libusb_claim_interface(device->handle, 0) == 0) {
++                    claimed = 1;
++                }
++            }
++            if(!claimed) {
++                libusb_close(device->handle);
++                free(device);
++                continue;
++            }
++
++            libusb_free_device_list(list, 1);
++            return device;
+         }
+     }
+-    if(!found) {
+-        libusb_free_device_list(list, 1);
+-        free(device);
+-        return NULL;
+-    }
+-    device->mode = desc.idProduct;
+     libusb_free_device_list(list, 1);
+-    if(ret != 0){
+-        libusb_close(device->handle);
+-        free(device);
+-        return NULL;
+-    }
+-    ret = libusb_set_configuration(device->handle, 1);
+-    if(ret != 0){
+-        libusb_close(device->handle);
+-        return NULL;
+-    }
+-    if(device->mode > RECOVERY_MODE_2) {
+-        ret = libusb_claim_interface(device->handle, 1);
+-        if(ret != 0){
+-            libusb_close(device->handle);
+-            return NULL;
+-        }
+-        ret = libusb_set_interface_alt_setting(device->handle, 1, 1);
+-        if (ret != 0) {
+-            libusb_close(device->handle);
+-            return NULL;
+-        }
+-    }
+-    else {
+-        ret = libusb_claim_interface(device->handle, 0);
+-        if(ret != 0){
+-            libusb_close(device->handle);
+-            return NULL;
+-        }
+-    }
+-    return device;
++    return NULL;
+ }
+ 
+ void usb_close(usb_device_t device) {
+@@ -364,19 +366,18 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
+ 
+ usb_device_t usb_reconnect(usb_device_t device, float wait) {
+     usb_close(device);
+-    if(wait != 0){
+-        long start = get_nanos();
+-        while((get_nanos() - start) < (wait * (1000000/*10 * 6*/)));
++    if(wait > 0){
++        usleep((useconds_t)(wait * 1000000.0));
+     }
+-    usb_device_t new_device = NULL;
+-    for(int i = 0; i < 5; i++){
+-        new_device = usb_get_device_handle();
++    for(int i = 0; i < 60; i++){
++        usb_device_t new_device = usb_get_device_handle();
+         if(new_device){
+             return new_device;
+         }
+-        sleep(1);
++        usleep(100000);
+     }
+     return NULL;
+ }
+ 
+ 
++

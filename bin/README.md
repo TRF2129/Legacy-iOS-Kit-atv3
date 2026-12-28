@@ -51,7 +51,7 @@ These binaries use the same source on Linux and macOS.
 | plistutil            | https://github.com/LukeZGD/idevicerestore |
 | powdersn0w           | https://github.com/LukeZGD/powdersn0w_pub |
 | primepwn             | https://github.com/LukeZGD/primepwn |
-| pwnedDFU               | https://github.com/LukeZGD/iPwnder32 |
+| pwnedDFU               | https://github.com/LukeZGD/iPwnder32 (Linux: static build patched for reliable post-exploit USB reconnect and kernel driver auto-detach; see `bin/patches/ipwnder32-linux-reconnect.patch`) |
 | pzb                  | https://github.com/LukeZGD/partialzipbrowser |
 | restoredpatcher     | https://gist.github.com/LukeZGD/d7c529aa5ef6e665cfbba5053ea7dc5b |
 | sepfix | https://github.com/pwnerblu/surrealra1n/blob/development/sep-bridge/ascm-bridge-a12-a13.c |
