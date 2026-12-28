@@ -3137,6 +3137,7 @@ device_enter_mode() {
                 print "* Include this in your log/screenshot for pwning assistance if needed."
             fi
 
+            device_ibss_sent=
             log "Placing device to pwnDFU mode using $tool"
             print "* If pwning fails and gets stuck, you can press Ctrl+C to cancel, then re-enter DFU and retry."
             local wsl_to=
