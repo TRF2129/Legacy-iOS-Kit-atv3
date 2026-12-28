@@ -51,7 +51,7 @@ These binaries use the same source on Linux and macOS.
 | plistutil            | https://github.com/LukeZGD/idevicerestore |
 | powdersn0w           | https://github.com/LukeZGD/powdersn0w_pub |
 | primepwn             | https://github.com/LukeZGD/primepwn |
-| pwnedDFU               | https://github.com/LukeZGD/iPwnder32 (Linux: static build with `gcc -O2 -DDEBUG -std=gnu17 -ffile-prefix-map=$PWD=. -static` against libusb built with `--disable-udev --enable-static --disable-shared`, patched per `bin/patches/ipwnder32-linux-reconnect.patch` for reliable USB reconnect, auto-detach, timestamped console progress, and a dedicated exact `axi0mX/ipwndfu` payload+USB sequence for `0x8947` / S5L8947 `iBoot-1458.2` `AppleTV3,2` — fixing corrupted shellcode placeholders and broken UaF cancel timing in upstream iPwnder32) |
+| pwnedDFU               | https://github.com/LukeZGD/iPwnder32 (Linux: static build with `gcc -O2 -DDEBUG -std=gnu17 -ffile-prefix-map=$PWD=. -static` against libusb 1.0.27 built with `--enable-udev=no --enable-static --disable-shared`, patched per `bin/patches/ipwnder32-linux-reconnect.patch` for reliable USB reconnect, auto-detach, timestamped console progress, and a dedicated exact `axi0mX/ipwndfu` payload+USB sequence for `0x8947` / S5L8947 `iBoot-1458.2` `AppleTV3,2` — fixing corrupted shellcode placeholders and broken UaF cancel timing in upstream iPwnder32) |
 | pzb                  | https://github.com/LukeZGD/partialzipbrowser |
 | restoredpatcher     | https://gist.github.com/LukeZGD/d7c529aa5ef6e665cfbba5053ea7dc5b |
 | sepfix | https://github.com/pwnerblu/surrealra1n/blob/development/sep-bridge/ascm-bridge-a12-a13.c |
