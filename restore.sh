@@ -3177,10 +3177,28 @@ device_enter_mode() {
                     print "* Official ipwndfu now handles pwned DFU for AppleTV3,2 on Linux, with timestamped console output."
                     $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
                     tool_pwned=$?
+                    # Over USB/IP (WSL), the device re-enumeration after the exploit's USB
+                    # resets races the usbip re-attach; if ipwndfu missed the window, the
+                    # device usually re-enters SecureROM DFU within seconds. Wait up to 15s
+                    # for DFU mode and retry the exploit once before the C fallback.
                     if [[ $tool_pwned != 0 ]]; then
-                        warn "Official ipwndfu failed (code $tool_pwned). Falling back to C pwnedDFU..."
-                        $wsl_to $sudo "$dir/pwnedDFU" -p
-                        tool_pwned=$?
+                        local dwait=0
+                        while (( dwait < 15 )) && ! lsusb 2>/dev/null | grep -q "05ac:1227"; do
+                            sleep 1
+                            ((dwait++))
+                        done
+                        if lsusb 2>/dev/null | grep -q "05ac:1227"; then
+                            logt "Device is back in DFU mode after \${dwait}s - retrying official ipwndfu once..."
+                            $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
+                            tool_pwned=$?
+                        else
+                            warn "Device did not re-enter DFU mode after ipwndfu failure (it likely rebooted to Recovery mode)."
+                        fi
+                        if [[ $tool_pwned != 0 ]] && lsusb 2>/dev/null | grep -q "05ac:1227"; then
+                            warn "Official ipwndfu failed (code $tool_pwned). Falling back to C pwnedDFU..."
+                            $wsl_to $sudo "$dir/pwnedDFU" -p
+                            tool_pwned=$?
+                        fi
                     fi
                 elif [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
                     logt "Running pwning tool (pwnedDFU -p) as root on Linux for AppleTV3,2."
