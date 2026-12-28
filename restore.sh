@@ -60,7 +60,7 @@ exit_message() {
 
 clean() {
     exit_message
-    kill $httpserver_pid $iproxy_pid $anisette_pid $sshfs_pid 2>/dev/null
+    kill $httpserver_pid $iproxy_pid $anisette_pid $sshfs_pid $wsl_usb_pid 2>/dev/null
     popd &>/dev/null
     [[ -d "$(dirname "$0")/tmp$$/" ]] && rm -rf "$(dirname "$0")/tmp$$/"* "$(dirname "$0")/tmp$$/"
     [[ $noclean == 1 ]] && return
@@ -122,6 +122,7 @@ List of options:
     --device=<type>           Specify device type (eg. iPhone8,1)
     --dfuhelper               Launch to DFU Mode Helper only
     --disable-usbmuxd         Disable use of own usbmuxd instance on Linux
+    --disable-wsl-usb         Disable automatic USB passthrough from Windows to WSL
     --enable-sudoloop         Enable running some tools as root on Linux
     --ecid=<ecid>             Specify device ECID
     --entry-device            Enable manual device type and ECID entry
@@ -135,6 +136,7 @@ List of options:
     --no-device               Enable no device mode
     --old-menu                Use the old menus with number select and y/n
     --pwn                     Pwn the connected device
+    --wsl-busid=<busid>       Specify usbipd busid of device on Windows to connect to in WSL
     --skip-verify             Skip verification checks for IPSW selection
     --sshrd                   Enter SSH ramdisk mode
     --sshrd-menu              Re-enter SSH ramdisk menu (device must be in SSH ramdisk mode)
@@ -351,6 +353,535 @@ select_yesno() {
     return $res
 }
 
+wsl_detect() {
+    [[ $OSTYPE == "linux"* ]] || return 1
+    grep -qiE "microsoft|wsl" /proc/sys/kernel/osrelease /proc/version 2>/dev/null
+}
+
+wsl_init_vars() {
+    [[ -n $wsl_vars_done ]] && [[ -n $wsl_usbipd ]] && return 0
+    [[ -n $wsl_vars_failed ]] && return 1
+    wsl_vars_done=1
+
+    wsl_usbipd="$(command -v usbipd.exe 2>/dev/null)"
+    if [[ -z $wsl_usbipd ]]; then
+        local p
+        for p in "/mnt/c/Program Files/usbipd-win/usbipd.exe" "/mnt/d/Program Files/usbipd-win/usbipd.exe"; do
+            if [[ -f $p ]]; then
+                wsl_usbipd="$p"
+                break
+            fi
+        done
+    fi
+    if [[ -z $wsl_usbipd ]]; then
+        wsl_vars_failed=1
+        return 1
+    fi
+
+    wsl_usbip_win="$(wslpath -w "$wsl_usbipd" 2>/dev/null)"
+    [[ -z $wsl_usbip_win ]] && wsl_usbip_win='C:\Program Files\usbipd-win\usbipd.exe'
+
+    wsl_powershell="$(command -v powershell.exe 2>/dev/null)"
+    if [[ -z $wsl_powershell && -f /mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe ]]; then
+        wsl_powershell=/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe
+    fi
+
+    wsl_saved_dir="$(cd ../saved 2>/dev/null && pwd)"
+    [[ -z $wsl_saved_dir ]] && wsl_saved_dir="$(pwd)/../saved"
+
+    # Prefer usbipd-win's bundled usbip client; distro wrappers often break on WSL kernels
+    local wsl_dir
+    wsl_dir="$(dirname "$wsl_usbipd")"
+    if [[ -f $wsl_dir/WSL/usbip ]]; then
+        cp "$wsl_dir/WSL/usbip" "$wsl_saved_dir/usbip-wsl" 2>/dev/null
+        chmod +x "$wsl_saved_dir/usbip-wsl" 2>/dev/null
+        wsl_usbip_client="$wsl_saved_dir/usbip-wsl"
+    else
+        wsl_usbip_client="$(command -v usbip 2>/dev/null)"
+    fi
+
+    # Host IP used by WSL to reach Windows
+    local netmode hexgw
+    netmode="$(wslinfo --networking-mode 2>/dev/null | tr -d '\r')"
+    case $netmode in
+        mirrored | virtioproxy | consomme ) wsl_host_ip="127.0.0.1";;
+        * )
+            wsl_host_ip="$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}')"
+            if [[ -z $wsl_host_ip ]]; then
+                hexgw="$(awk '$2 == "00000000" {print $3; exit}' /proc/net/route 2>/dev/null)"
+                [[ -n $hexgw ]] && wsl_host_ip="$((16#${hexgw:6:2})).$((16#${hexgw:4:2})).$((16#${hexgw:2:2})).$((16#${hexgw:0:2}))"
+            fi
+        ;;
+    esac
+    [[ -z $wsl_host_ip ]] && wsl_host_ip="127.0.0.1"
+
+    # The standard usbipd Windows service depends on VBoxUsbMon
+    wsl_has_vboxusbmon=0
+    if [[ -n $wsl_powershell ]]; then
+        local vboxsvc
+        vboxsvc="$("$wsl_powershell" -NoProfile -Command "(Get-Service -Name VBoxUsbMon -ErrorAction SilentlyContinue).Status" 2>/dev/null | tr -d '\r')"
+        [[ $vboxsvc == "Running" ]] && wsl_has_vboxusbmon=1
+    fi
+    return 0
+}
+
+# Lists connected Apple mobile devices on Windows as TSV:
+# busid, pid, shared (0/1), forced (0/1), client ip, description
+wsl_list_apple_devices() {
+    local out
+    out="$("$wsl_usbipd" state 2>/dev/null | tr -d '\r')"
+    if [[ -n $out && -n $(command -v python3) ]]; then
+        if printf '%s' "$out" | python3 -c '
+import sys, json, re
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+seen = set()
+for d in data.get("Devices", []):
+    busid = d.get("BusId")
+    inst = d.get("InstanceId") or ""
+    m = re.search(r"VID_05AC&PID_(12[0-9A-Fa-f]{2})\\", inst)
+    if busid and m and busid not in seen:
+        seen.add(busid)
+        pid = m.group(1).lower()
+        shared = 1 if d.get("PersistedGuid") else 0
+        forced = 1 if d.get("IsForced") else 0
+        client = d.get("ClientIPAddress") or ""
+        desc = " ".join((d.get("Description") or "").split())
+        print(f"{busid}\t{pid}\t{shared}\t{forced}\t{client}\t{desc}")
+'; then
+            return 0
+        fi
+    fi
+    LC_ALL=C "$wsl_usbipd" list 2>/dev/null | tr -d '\r' | awk '
+        /^[0-9]+-[0-9]+/ && tolower($2) ~ /^05ac:12[0-9a-f][0-9a-f]$/ {
+            busid=$1; split($2, a, ":"); pid=tolower(a[2]);
+            shared=0; forced=0; client=""; line=$0;
+            for (i=3; i<=NF; i++) {
+                if ($i == "Shared") shared=1;
+                if ($i == "Attached") client="attached";
+            }
+            if (line ~ /\(forced\)/) forced=1;
+            print busid "\t" pid "\t" shared "\t" forced "\t" client "\t" line
+        }'
+}
+
+wsl_dev_info() {
+    wsl_list_apple_devices | awk -F'\t' -v b="$1" '$1 == b {print; exit}'
+}
+
+wsl_list_attached_busids() {
+    [[ -n $wsl_usbip_client ]] || return 0
+    "$wsl_usbip_client" port 2>/dev/null | grep 'usbip://' | awk '{print $NF}' | awk -F/ '{print $NF}'
+}
+
+wsl_is_attached_local() {
+    local busid="$1" pid="$2"
+    # Ground truth: the Apple device is enumerated in WSL USB
+    if command -v lsusb >/dev/null 2>&1; then
+        if [[ -n $pid ]]; then
+            lsusb -d "05ac:$pid" >/dev/null 2>&1 && return 0
+        else
+            lsusb -d "05ac:" >/dev/null 2>&1 && return 0
+        fi
+        return 1
+    fi
+    if [[ -n $wsl_usbip_client ]]; then
+        wsl_list_attached_busids | grep -qx "$busid"
+        return
+    fi
+    return 1
+}
+
+wsl_detach_local_busid() {
+    local busid="$1" sn="$2" ports p
+    [[ -n $wsl_usbip_client ]] || return 0
+    # Handle both "usbip://host/busid" and direct usbip attach ("unknown host") port listings
+    ports="$("$wsl_usbip_client" port 2>/dev/null | awk -v b="$busid" '
+        /^Port / {
+            if (keep && p != "") print p;
+            p=$2; gsub(":", "", p); keep=0
+        }
+        /usbip:\/\// { n=split($NF, a, "/"); if (a[n] == b) keep=1 }
+        /05ac:12/ { keep=1 }
+        END { if (keep && p != "") print p }' | sort -u)"
+    for p in $ports; do
+        $sudo $sn "$wsl_usbip_client" detach -p "$((10#$p))" >/dev/null 2>&1
+    done
+}
+
+wsl_port_open() {
+    timeout 3 bash -c "echo > /dev/tcp/$wsl_host_ip/$1" 2>/dev/null
+}
+
+wsl_elevate_usbipd() {
+    local waitflag="$1" argline="$2"
+    [[ -n $wsl_powershell ]] || return 1
+    local ps_cmd
+    if [[ $waitflag == "wait" ]]; then
+        ps_cmd="\$p = Start-Process -FilePath '$wsl_usbip_win' -ArgumentList '$argline' -Verb RunAs -WindowStyle Hidden -PassThru -Wait; if (\$p) { exit \$p.ExitCode } else { exit 1 }"
+    else
+        ps_cmd="Start-Process -FilePath '$wsl_usbip_win' -ArgumentList '$argline' -Verb RunAs -WindowStyle Hidden"
+    fi
+    "$wsl_powershell" -NoProfile -Command "$ps_cmd" >/dev/null 2>&1
+}
+
+wsl_repair_vbox() {
+    local sn="$1"
+    [[ -n $(command -v python3) && -n $wsl_powershell ]] || return 1
+
+    if [[ -n $sn ]]; then
+        # Background watcher: at most one auto-repair attempt per script run to avoid UAC spam
+        [[ $wsl_bg_repair_done == 1 ]] && return 1
+        wsl_bg_repair_done=1
+        log "Windows VBoxUSB/VBoxUSBMon drivers need repair; please approve the UAC prompt on Windows..."
+    else
+        print "* Repairing Windows VBoxUSB/VBoxUSBMon drivers for USB passthrough (approve the UAC prompt on Windows)..."
+    fi
+
+    local ps_inner
+    ps_inner='
+$ErrorActionPreference = "SilentlyContinue"
+$supVer = (Get-Item "C:\WINDOWS\system32\drivers\VBoxSup.sys").VersionInfo.FileVersion
+$vp = ($supVer.Split(".")[0..2]) -join "."
+$usbSrc = Get-ChildItem "C:\WINDOWS\system32\DriverStore\FileRepository\vboxusb.inf_amd64_*\VBoxUSB.sys" | Where-Object { $_.VersionInfo.FileVersion -like "$vp*" } | Select-Object -First 1
+$monSrc = Get-ChildItem "C:\WINDOWS\system32\DriverStore\FileRepository\vboxusbmon.inf_amd64_*\VBoxUSBMon.sys" | Where-Object { $_.VersionInfo.FileVersion -like "$vp*" } | Select-Object -First 1
+if (-not $usbSrc) { $usbSrc = Get-Item "C:\Program Files\usbipd-win\Drivers\VBoxUSB.sys" }
+if (-not $monSrc) { $monSrc = Get-Item "C:\Program Files\usbipd-win\Drivers\VBoxUSBMon.sys" }
+
+# Never stop a running VBoxUSBMon (hub filter driver can deadlock in STOP_PENDING); only start it if not running
+if (-not (Get-Service VBoxUSBMon)) {
+    if ($monSrc) { Copy-Item $monSrc.FullName "C:\WINDOWS\System32\drivers\VBoxUSBMon.sys" -Force }
+    & sc.exe create VBoxUSBMon "binPath= C:\WINDOWS\System32\drivers\VBoxUSBMon.sys" "type= kernel" "start= demand" | Out-Null
+}
+if ((Get-Service VBoxUSBMon).Status -ne "Running" -and (Get-Service VBoxUSBMon).Status -ne "StopPending") {
+    & sc.exe start VBoxUSBMon 2>&1 | Out-Null
+}
+Start-Sleep -Seconds 1
+
+# Only replace VBoxUSB.sys while VBoxUSB service is stopped (file is locked when running)
+$usbSvc = Get-CimInstance Win32_SystemDriver -Filter "Name='VBoxUSB'"
+if ($usbSrc -and $usbSvc.State -ne "Running") {
+    Copy-Item $usbSrc.FullName "C:\WINDOWS\System32\drivers\VBoxUSB.sys" -Force
+}
+
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "USB\VID_05AC&PID_12*" } | ForEach-Object {
+    & pnputil.exe /restart-device $_.InstanceId 2>&1 | Out-Null
+}
+Start-Sleep -Seconds 2
+'
+    local b64_inner b64_outer ps_outer
+    b64_inner="$(python3 -c 'import sys, base64; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())' <<< "$ps_inner")"
+    ps_outer="\$p = Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile','-EncodedCommand','$b64_inner' -PassThru -Wait -WindowStyle Hidden; exit \$p.ExitCode"
+    b64_outer="$(python3 -c 'import sys, base64; print(base64.b64encode(sys.stdin.read().encode("utf-16le")).decode())' <<< "$ps_outer")"
+    "$wsl_powershell" -NoProfile -EncodedCommand "$b64_outer" >/dev/null 2>&1
+}
+
+wsl_ensure_server() {
+    local sn="$1"
+    wsl_port_open 3240 && return 0
+    # In the background watcher, only attempt one elevated server launch to avoid repeated UAC prompts
+    if [[ -n $sn ]]; then
+        [[ $wsl_bg_server_tried == 1 ]] && return 1
+        wsl_bg_server_tried=1
+    fi
+    log "Starting usbipd server on Windows (please click Yes on the Windows UAC prompt)..."
+    wsl_elevate_usbipd nowait "server" || return 1
+    local i=0
+    while (( i < 15 )); do
+        sleep 1
+        wsl_port_open 3240 && return 0
+        ((i++))
+    done
+    return 1
+}
+
+wsl_bind_device() {
+    local busid="$1" force="$2" sn="$3"
+    local forcearg=()
+    local forcestr=""
+    if [[ $force == 1 ]]; then
+        forcearg+=(--force)
+        forcestr=" --force"
+    fi
+
+    local row shared forced
+    row="$(wsl_dev_info "$busid")"
+    shared="$(echo "$row" | cut -f3)"
+    forced="$(echo "$row" | cut -f4)"
+    if [[ $shared == 1 && ( $force == 0 || $forced == 1 ) ]]; then
+        return 0
+    fi
+
+    "$wsl_usbipd" bind --busid "$busid" "${forcearg[@]}" >/dev/null 2>&1
+    sleep 1
+    row="$(wsl_dev_info "$busid")"
+    shared="$(echo "$row" | cut -f3)"
+    forced="$(echo "$row" | cut -f4)"
+    if [[ $shared == 1 && ( $force == 0 || $forced == 1 ) ]]; then
+        return 0
+    fi
+
+    if [[ -n $sn ]]; then
+        # Background re-bind (e.g. device switched to DFU/Recovery, which is a new InstanceId on Windows).
+        # Rate-limit UAC prompts per busid+pid to avoid nagging if the user cancels.
+        local key
+        key="${busid}_$(echo "$row" | cut -f2)"
+        local now
+        now=$(date +%s)
+        (( now - ${wsl_elev_last[$key]:-0} < 120 )) && return 1
+        wsl_elev_last[$key]=$now
+        log "Device busid $busid entered a new USB mode; sharing it with WSL (approve the UAC prompt on Windows)..."
+    else
+        print "* Windows administrator permission is needed to share this USB device with WSL."
+        print "* Please approve the UAC prompt on Windows (only needed once per device)."
+    fi
+    wsl_elevate_usbipd wait "bind --busid $busid$forcestr" || return 1
+
+    local i=0
+    while (( i < 5 )); do
+        row="$(wsl_dev_info "$busid")"
+        shared="$(echo "$row" | cut -f3)"
+        forced="$(echo "$row" | cut -f4)"
+        if [[ $shared == 1 && ( $force == 0 || $forced == 1 ) ]]; then
+            return 0
+        fi
+        sleep 1
+        ((i++))
+    done
+    return 1
+}
+
+wsl_ensure_vhci() {
+    local sn="$1"
+    [[ -d /sys/bus/platform/drivers/vhci_hcd ]] && return 0
+    $sudo $sn modprobe vhci-hcd 2>/dev/null
+    [[ -d /sys/bus/platform/drivers/vhci_hcd ]]
+}
+
+wsl_attach_busid() {
+    local busid="$1"
+    local row pid shared forced
+    row="$(wsl_dev_info "$busid")"
+    [[ -z $row ]] && return 1 # device not currently connected to Windows
+    pid="$(echo "$row" | cut -f2)"
+    shared="$(echo "$row" | cut -f3)"
+    forced="$(echo "$row" | cut -f4)"
+
+    if wsl_is_attached_local "$busid" "$pid"; then
+        return 0
+    fi
+
+    local sn=""
+    [[ $wsl_noninteractive == 1 ]] && sn="-n"
+    if ! wsl_ensure_vhci "$sn"; then
+        [[ $wsl_noninteractive != 1 ]] && warn "Failed to load vhci-hcd kernel module in WSL (required for USB passthrough)."
+        return 1
+    fi
+
+    # Try the standard usbipd attach if the VBoxUsbMon-based Windows service is healthy
+    if [[ $wsl_has_vboxusbmon == 1 ]]; then
+        [[ $shared != 1 ]] && wsl_bind_device "$busid" 0 "$sn"
+        timeout 40 "$wsl_usbipd" attach --wsl --busid "$busid" >"$wsl_saved_dir/wsl_usbip.log" 2>&1
+        local i=0
+        while (( i < 8 )); do
+            wsl_is_attached_local "$busid" "$pid" && return 0
+            sleep 1
+            ((i++))
+        done
+        [[ $wsl_noninteractive != 1 ]] && warn "Standard usbipd attach failed, trying direct USB/IP mode (log: saved/wsl_usbip.log)"
+    fi
+
+    # Direct USB/IP mode: force-bind avoids VBoxUsbMon/USBPcap driver conflicts and works with a standalone server
+    if [[ $shared != 1 || $forced != 1 ]]; then
+        if ! wsl_bind_device "$busid" 1 "$sn"; then
+            [[ $wsl_noninteractive != 1 ]] && warn "Failed to share Apple device (busid $busid) with usbipd."
+            return 1
+        fi
+    fi
+    if ! wsl_ensure_server "$sn"; then
+        [[ $wsl_noninteractive != 1 ]] && warn "Could not connect to usbipd server on Windows (port 3240)."
+        return 1
+    fi
+    if [[ -z $wsl_usbip_client ]]; then
+        [[ $wsl_noninteractive != 1 ]] && warn "usbip client binary not found."
+        return 1
+    fi
+
+    # Remove any stale local vhci port and stale server-side export before attaching
+    wsl_detach_local_busid "$busid" "$sn"
+    local clientip
+    clientip="$(echo "$row" | cut -f5)"
+    if [[ -n $clientip ]]; then
+        "$wsl_usbipd" detach --busid "$busid" >/dev/null 2>&1
+        sleep 1
+    fi
+
+    timeout 30 $sudo $sn "$wsl_usbip_client" attach -r "$wsl_host_ip" -b "$busid" >"$wsl_saved_dir/wsl_usbip.log" 2>&1
+    # Handle stale export busy or busid shift after re-enumeration
+    if ! wsl_is_attached_local "$busid" "$pid" && [[ $(grep -c "Device busy" "$wsl_saved_dir/wsl_usbip.log" 2>/dev/null) -gt 0 ]]; then
+        "$wsl_usbipd" detach --busid "$busid" >/dev/null 2>&1
+        sleep 1
+        [[ -n $(wsl_dev_info "$busid") ]] && timeout 30 $sudo $sn "$wsl_usbip_client" attach -r "$wsl_host_ip" -b "$busid" >"$wsl_saved_dir/wsl_usbip.log" 2>&1
+    fi
+    local i=0
+    while (( i < 8 )); do
+        wsl_is_attached_local "$busid" "$pid" && return 0
+        sleep 1
+        ((i++))
+    done
+
+    # Device failed to claim on Windows (e.g. missing VBoxUSBMon or VBoxUSB driver error) -> repair and retry once
+    if [[ $(grep -c "Device in error state" "$wsl_saved_dir/wsl_usbip.log" 2>/dev/null) -gt 0 ]] || [[ $wsl_noninteractive != 1 ]]; then
+        wsl_repair_vbox "$sn"
+        wsl_detach_local_busid "$busid" "$sn"
+        timeout 30 $sudo $sn "$wsl_usbip_client" attach -r "$wsl_host_ip" -b "$busid" >"$wsl_saved_dir/wsl_usbip.log" 2>&1
+        i=0
+        while (( i < 8 )); do
+            wsl_is_attached_local "$busid" "$pid" && return 0
+            sleep 1
+            ((i++))
+        done
+    fi
+    return 1
+}
+
+# Echoes the busid of the Apple device to use. All UI output goes to stderr.
+wsl_pick_target_busid() {
+    local interactive="$1"
+    if [[ -n $wsl_busid_arg ]]; then
+        echo "$wsl_busid_arg"
+        return 0
+    fi
+
+    local rows
+    rows="$(wsl_list_apple_devices)"
+    [[ -z $rows ]] && return 1
+
+    local savedbusid
+    savedbusid="$(cat "$wsl_saved_dir/wsl_busid" 2>/dev/null)"
+    if [[ -n $savedbusid ]] && echo "$rows" | cut -f1 | grep -qx "$savedbusid"; then
+        echo "$savedbusid"
+        return 0
+    fi
+
+    local busids=() labels=()
+    local b pid desc
+    while IFS=$'\t' read -r b pid _ _ _ desc; do
+        [[ -z $b ]] && continue
+        busids+=("$b")
+        labels+=("$b (05ac:$pid - $desc)")
+    done <<< "$rows"
+
+    if (( ${#busids[@]} == 0 )); then
+        return 1
+    elif (( ${#busids[@]} == 1 )); then
+        echo "${busids[0]}"
+        return 0
+    fi
+
+    # Multiple Apple devices connected to Windows
+    if [[ $interactive == 1 && -t 0 ]]; then
+        print "* Multiple Apple devices detected on Windows:" >&2
+        local i
+        for (( i=0; i<${#busids[@]}; i++ )); do
+            print "  $((i+1))) ${labels[$i]}" >&2
+        done
+        local choice
+        read -r -p "$(input "Select device number to connect (default 1): ")" choice >&2
+        [[ $choice =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#busids[@]} )) || choice=1
+        echo "${busids[$((choice-1))]}"
+    else
+        echo "${busids[0]}"
+    fi
+}
+
+wsl_usb_watcher() {
+    wsl_noninteractive=1
+    declare -A wsl_elev_last=()
+    local fail_logged=
+    while true; do
+        # While attached locally, only do cheap local checks (no Windows process spawning)
+        if [[ -n $wsl_target_busid ]] && wsl_is_attached_local "$wsl_target_busid" ""; then
+            sleep 2
+            continue
+        fi
+
+        # Device is not attached locally -> re-check Windows USB state and (re)attach
+        if [[ -z $wsl_target_busid ]] || [[ -z $(wsl_dev_info "$wsl_target_busid") ]]; then
+            wsl_target_busid="$(wsl_pick_target_busid 0)"
+        fi
+        if [[ -n $wsl_target_busid ]]; then
+            if wsl_attach_busid "$wsl_target_busid"; then
+                log "Auto-connected Apple device from Windows (busid $wsl_target_busid)"
+                echo "$wsl_target_busid" > "$wsl_saved_dir/wsl_busid"
+                fail_logged=
+                sleep 2
+            else
+                if [[ -z $fail_logged ]]; then
+                    warn "Waiting to connect Apple device (busid $wsl_target_busid) from Windows..."
+                    fail_logged=1
+                fi
+                sleep 4
+            fi
+        else
+            fail_logged=
+            sleep 3
+        fi
+    done
+}
+
+wsl_setup_usb() {
+    [[ $is_wsl == 1 ]] || return 0
+    [[ $wsl_disable_usb == 1 || $device_argmode == "none" ]] && return 0
+
+    log "WSL detected. Setting up automatic USB connection from Windows (usbipd-win)..."
+    if ! wsl_init_vars; then
+        warn "usbipd-win was not found on Windows; USB passthrough cannot be set up automatically."
+        print "* Install usbipd-win from a Windows PowerShell window with:"
+        print "    winget install --interactive --exact dorssel.usbipd-win"
+        print "* Or pass --disable-wsl-usb to skip USB passthrough."
+        return 0
+    fi
+
+    if ! wsl_ensure_vhci ""; then
+        warn "vhci-hcd kernel module is unavailable in WSL. Update WSL with 'wsl --update' on Windows."
+        return 0
+    fi
+
+    if [[ -n $wsl_busid_arg ]]; then
+        wsl_target_busid="$wsl_busid_arg"
+    else
+        wsl_target_busid="$(wsl_pick_target_busid 1)"
+    fi
+
+    if [[ -n $wsl_target_busid ]]; then
+        echo "$wsl_target_busid" > "$wsl_saved_dir/wsl_busid"
+        local row pid desc
+        row="$(wsl_dev_info "$wsl_target_busid")"
+        pid="$(echo "$row" | cut -f2)"
+        desc="$(echo "$row" | cut -f6-)"
+        log "Target device on Windows: busid $wsl_target_busid (${pid:-unknown} $desc)"
+        wsl_noninteractive=0
+        if wsl_attach_busid "$wsl_target_busid"; then
+            log "Apple device is now connected to WSL."
+            [[ -n $(command -v lsusb && lsusb -d 05ac: 2>/dev/null) ]] && print "* USB: $(lsusb -d 05ac: | head -1)"
+            print "* Note: if you want iTunes/Windows to use the device again later, run on Windows:"
+            print "    usbipd unbind --busid $wsl_target_busid"
+        else
+            warn "Could not connect the device right now. Will keep retrying in the background."
+            print "* Make sure the device is plugged into Windows and try unplugging/replugging it."
+            [[ -s $wsl_saved_dir/wsl_usbip.log ]] && cat "$wsl_saved_dir/wsl_usbip.log"
+        fi
+    else
+        warn "No Apple USB device found on Windows yet. Will auto-connect once one is plugged in."
+    fi
+
+    wsl_usb_watcher &
+    wsl_usb_pid=$!
+}
+
 set_tool_paths() {
     : '
     sets variables: platform, platform_ver, dir
@@ -375,6 +906,7 @@ set_tool_paths() {
         platform="linux"
         platform_ver="$PRETTY_NAME"
         dir="../bin/linux/"
+        wsl_detect && is_wsl=1
 
         # architecture check
         platform_arch="$(uname -m)"
@@ -527,6 +1059,9 @@ set_tool_paths() {
             ipwnder="$sudo "
             irecovery="$sudo "
             primepwn="$sudo "
+        fi
+        if [[ $is_wsl == 1 ]]; then
+            wsl_setup_usb
         fi
         if [[ $(command -v gio) && ! -e ../resources/new && $device_argmode != "none" ]]; then
             log "gio detected. Unmounting all iOS devices with it"
@@ -725,11 +1260,13 @@ install_depends() {
         $sudo pacman -Sy --noconfirm --needed aria2 base-devel ca-certificates ca-certificates-mozilla curl git libimobiledevice openssh python sshfs udev unzip usbmuxd usbutils vim zenity zip zstd
 
     elif [[ $distro == "debian" ]]; then
-        if [[ -n $ubuntu_ver ]]; then
+        if [[ -n $ubuntu_ver && $(command -v add-apt-repository) ]]; then
             $sudo add-apt-repository -y universe
         fi
         $sudo apt update
-        $sudo apt install -m -y aria2 ca-certificates curl git libssl3 libzstd1 openssh-client patch python3 sshfs unzip usbmuxd usbutils xxd zenity zip zlib1g
+        local ssl_pkg="libssl3"
+        ! apt-cache show libssl3 >/dev/null 2>&1 && ssl_pkg="libssl3t64"
+        $sudo apt install -m -y aria2 ca-certificates curl git $ssl_pkg kmod libzstd1 openssh-client patch python3 sshfs unzip usbmuxd usbutils xxd zenity zip zlib1g
         if [[ $(command -v systemctl 2>/dev/null) ]]; then
             $sudo systemctl enable --now udev systemd-udevd usbmuxd 2>/dev/null
         fi
@@ -1340,6 +1877,23 @@ device_get_info() {
         device_mode="$($irecovery -q | awk '/^MODE:/ {print $2}')"
     fi
 
+    # On WSL, the device may still be attaching from Windows or usbmuxd may still be enumerating it
+    if [[ -z $device_mode && $is_wsl == 1 && $wsl_disable_usb != 1 && $device_argmode != "none" ]]; then
+        log "Waiting for Apple device to be connected from Windows..."
+        local wsl_wait=0
+        while (( wsl_wait < 30 )); do
+            idi_output="$($ideviceinfo -s 2>/dev/null)" || idi_output="$($ideviceinfo 2>/dev/null)"
+            if [[ $? == 0 && -n $idi_output ]]; then
+                device_mode="Normal"
+                break
+            fi
+            device_mode="$($irecovery -q 2>/dev/null | awk '/^MODE:/ {print $2}')"
+            [[ -n $device_mode ]] && break
+            sleep 1
+            ((wsl_wait++))
+        done
+    fi
+
     if [[ $device_mode == "Recovery" && $device_pwnrec == 1 ]]; then
         device_mode="DFU"
     fi
@@ -1351,7 +1905,12 @@ device_get_info() {
             error_msg+=$'\n* Double-check if the device is being detected by iTunes/Finder.'
         else
             error_msg+=$'\n* If your device in normal mode is not being detected, this is likely a usbmuxd issue.'
-            error_msg+=$'\n* You may also try again in a live USB.'
+            if [[ $is_wsl == 1 ]]; then
+                error_msg+=$'\n* On WSL, make sure the device shows up in usbipd list on Windows (not bound to another client).'
+                error_msg+=$'\n* Check saved/wsl_usbip.log for USB attach errors, or try --wsl-busid=<busid>.'
+            else
+                error_msg+=$'\n* You may also try again in a live USB.'
+            fi
         fi
         error_msg+=$'\n* Try restarting your PC/Mac as well as using different USB ports/cables.'
         error_msg+=$'\n* For more details, read the "Troubleshooting" wiki page in GitHub.\n* Troubleshooting link: https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/Troubleshooting'
@@ -2088,22 +2647,50 @@ device_dfuhelper() {
     fi
 
     # steps from https://blog.elcomsoft.com/2022/10/how-to-put-apple-tv-3-2012-2013-apple-tv-hd-2015-and-apple-tv-4k-2017-into-dfu/
-    if [[ $device_type == AppleTV[23]* ]]; then
-        print "* Do the following steps for entering DFU mode for Apple TV."
-        print "1. Make sure the device is connected to power and is turned on"
-        print "2. Make sure the device is connected to the computer using a micro-USB cable"
-        print "3. Press and hold Down and Menu button until the LED starts flashing very quickly (6 seconds)"
-        print "4. Release both buttons"
-        print "5. Quickly press and hold Play and Menu button until the LED starts flashing very quickly (6 seconds)"
-        print "6. Release both buttons"
-        device_find_mode DFU 50
-    elif [[ $device_type == "AppleTV5,3" ]]; then
-        print "* Do the following steps for entering DFU mode for Apple TV."
-        print "1. Make sure the device is connected to power and is turned on"
-        print "2. Connect the device to the computer using a USB-C cable"
-        print "3. Press and hold the Menu and Play buttons until the LED starts flashing rapidly (6 seconds)"
-        print "4. Release both buttons"
-        device_find_mode DFU 50
+    # Apple TVs have no home/power buttons, so handle their DFU flow here and return cleanly
+    if [[ $device_type == AppleTV[23]* || $device_type == "AppleTV5,3" ]]; then
+        while true; do
+            if [[ $device_type == AppleTV[23]* ]]; then
+                print "* Do the following steps for entering DFU mode for Apple TV."
+                print "1. Make sure the device is connected to power and is turned on"
+                print "2. Make sure the device is connected to the computer using a micro-USB cable"
+                print "3. Press and hold Down and Menu button until the LED starts flashing very quickly (6 seconds)"
+                print "4. Release both buttons"
+                print "5. Quickly press and hold Play and Menu button until the LED starts flashing very quickly (6 seconds)"
+                print "6. Release both buttons"
+            else
+                print "* Do the following steps for entering DFU mode for Apple TV."
+                print "1. Make sure the device is connected to power and is turned on"
+                print "2. Connect the device to the computer using a USB-C cable"
+                print "3. Press and hold the Menu and Play buttons until the LED starts flashing rapidly (6 seconds)"
+                print "4. Release both buttons"
+            fi
+            log "Finding device in DFU mode..."
+            local i=0
+            local found_dfu_now=
+            while (( i < 50 )); do
+                if [[ $platform == "linux" ]]; then
+                    if [[ $(lsusb 2>/dev/null | grep -c "05ac:1227") -ge 1 ]]; then
+                        found_dfu_now=1
+                        break
+                    fi
+                elif [[ $($irecovery -q 2>/dev/null | awk '/^MODE:/ {print $2}') == "DFU" ]]; then
+                    found_dfu_now=1
+                    break
+                fi
+                sleep 1
+                ((i++))
+            done
+            if [[ $found_dfu_now == 1 ]]; then
+                log "Found device in DFU mode."
+                device_mode="DFU"
+                return
+            fi
+            select_yesno "Failed to detect DFU mode. Would you like to retry?" 1
+            if [[ $? != 1 ]]; then
+                exit
+            fi
+        done
     fi
 
     print "* DFU Mode Helper - Get ready to enter DFU mode."
@@ -2557,13 +3144,19 @@ device_enter_mode() {
 
             log "Placing device to pwnDFU mode using $tool"
             print "* If pwning fails and gets stuck, you can press Ctrl+C to cancel, then re-enter DFU and retry."
+            local wsl_to=
+            if [[ $is_wsl == 1 ]]; then
+                wsl_to="timeout 90"
+                warn "On WSL (USB over USB/IP), software checkm8 pwning often fails or stalls due to USB timing."
+                print "* If pwning stalls, use kDFU from a jailbroken device, checkm8-a5 on external hardware, or restore to a signed version."
+            fi
             if [[ $tool == "gaster" ]]; then
-                $gaster pwn
+                $wsl_to $gaster pwn
                 tool_pwned=$?
                 log "gaster reset"
                 $gaster reset
             elif [[ $tool == "a6meowing" ]]; then
-                $a6meowing
+                $wsl_to $a6meowing
                 tool_pwned=$?
             elif [[ $tool == "litera1n" ]]; then
                 kuroutadori_litera1n -p
@@ -2583,7 +3176,7 @@ device_enter_mode() {
                 $primepwn
                 tool_pwned=$?
             elif [[ $tool == "ipwnder" ]]; then
-                $ipwnder -p
+                $wsl_to $ipwnder -p
                 tool_pwned=$?
             fi
             sleep 1
@@ -4395,8 +4988,22 @@ ipsw_prepare_32bit() {
         esac
     fi
     if [[ -s "$ipsw_custom.ipsw" ]]; then
-        log "Found existing Custom IPSW. Skipping IPSW creation."
-        return
+        local reuse_custom=1
+        if [[ $device_type == AppleTV[23]* ]]; then
+            # Catch a stale or mislabeled custom IPSW left over from a different/interrupted target (#1301)
+            rm -f BuildManifest.plist
+            file_extract_from_archive "$ipsw_custom.ipsw" BuildManifest.plist
+            local custom_bm_build="$($PlistBuddy -c "Print ProductBuildVersion" BuildManifest.plist 2>/dev/null | tr -d '"')"
+            rm -f BuildManifest.plist
+            if [[ -n $custom_bm_build && $custom_bm_build != "$device_target_build" ]]; then
+                warn "Existing Custom IPSW is build $custom_bm_build, expected $device_target_build. Rebuilding custom IPSW."
+                reuse_custom=
+            fi
+        fi
+        if [[ -n $reuse_custom ]]; then
+            log "Found existing Custom IPSW. Skipping IPSW creation."
+            return
+        fi
     elif [[ $ipsw_jailbreak == 1 && $ipsw_everuntether != 1 && $device_type != AppleTV[23]* ]]; then
         if [[ $target_vers_maj == 8 ]]; then
             daibutsu="daibutsu"
@@ -6856,7 +7463,22 @@ device_buttons() {
     fi
     input "pwnDFU/kDFU Mode Option"
     print "* This device needs to be in pwnDFU/kDFU mode before proceeding."
-    if [[ $device_proc == 5 ]]; then
+    if [[ $device_type == AppleTV[23]* ]]; then
+        # AppleTV3,1 needs checkm8-a5 hardware for pwnDFU, and AppleTV3,2 checkm8 on Linux is unreliable
+        if [[ $device_type == "AppleTV3,1" || ( $device_type == "AppleTV3,2" && $platform == "linux" ) ]]; then
+            selection=("kDFU" "pwnDFU")
+            print "* Selecting kDFU is recommended. Your device must be jailbroken and have OpenSSH installed for this option."
+        else
+            selection=("pwnDFU" "kDFU")
+            print "* Selecting pwnDFU is recommended."
+            print "* Selecting kDFU is for those that prefer the jailbroken method instead (have OpenSSH installed)."
+        fi
+        if [[ $device_type == "AppleTV3,1" ]]; then
+            warn "Selecting pwnDFU will require usage of checkm8-a5 (needs Pi Pico/RP2040). For more info: https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/checkm8-a5"
+        elif [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
+            warn "Selecting pwnDFU uses software checkm8, which has low success rates on Linux for AppleTV3,2."
+        fi
+    elif [[ $device_proc == 5 ]]; then
         print "* Selecting kDFU is recommended. Your device must be jailbroken and have OpenSSH installed for this option."
         print "* Selecting pwnDFU is only for those that have the option to use checkm8-a5 (needs Pi Pico)."
         warn "Selecting pwnDFU will require usage of checkm8-a5. For more info, go here: https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/checkm8-a5"
@@ -6896,7 +7518,7 @@ device_buttons2() {
     print "* This device needs to be jailbroken/in pwnDFU mode before proceeding."
     print "* Selecting Jailbroken is recommended. Your device must be jailbroken and have OpenSSH installed for this option."
     print "* Selecting pwnDFU is for those that prefer the ramdisk method instead."
-    if [[ $device_proc == 5 ]]; then
+    if [[ $device_proc == 5 || $device_type == "AppleTV3,1" ]]; then
         warn "Selecting pwnDFU will require usage of checkm8-a5."
         print "* For more info about checkm8-a5, go here: https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/checkm8-a5"
     fi
@@ -7729,6 +8351,9 @@ device_jailbreak_atv() {
         return
     fi
 
+    # Download Apple TV bootstrap/setup/untether files and set $atv
+    ipsw_prepare_atv
+
     case $build in
         12H1006 ) untether="atv-etason.tar";;
         10B809  ) untether="atv-p0sixspwn.tar";;
@@ -7755,12 +8380,19 @@ device_jailbreak_atv() {
         6.* ) device_send_rdtar fstab_rw.tar;;
     esac
 
+    # Upload and extract untether, bootstrap, and setup (data partition is mounted at /mnt1/private/var via mount.sh pv)
     log "Extracting $untether"
-    $ssh -p $ssh_port root@127.0.0.1 "tar -xvf /mnt1/$untether -C /mnt1; rm /mnt1/$untether"
+    cp "$atv/$untether" $jelbrek/ || error "Missing $untether. Please re-run the script to re-download Apple TV resources."
+    device_send_rdtar "$untether"
+    rm -f $jelbrek/"$untether"
 
-    cp $atv/atv-bootstrap.tar $jelbrek/
+    cp "$atv/atv-bootstrap.tar" $jelbrek/ || error "Missing atv-bootstrap.tar. Please re-run the script to re-download Apple TV resources."
     device_send_rdtar atv-bootstrap.tar
-    rm $jelbrek/atv-bootstrap.tar
+    rm -f $jelbrek/atv-bootstrap.tar
+
+    cp "$atv/atv-setup.tar" $jelbrek/ || error "Missing atv-setup.tar. Please re-run the script to re-download Apple TV resources."
+    device_send_rdtar atv-setup.tar
+    rm -f $jelbrek/atv-setup.tar
 
     # extras extraction
     if [[ $ipsw_openssh == 1 ]]; then
@@ -7773,6 +8405,15 @@ device_jailbreak_atv() {
     $ssh -p $ssh_port root@127.0.0.1 "reboot_bak"
 
     log "Cool, done and jailbroken (hopefully)"
+    if [[ $build == "12H1006" ]]; then
+        print "* Note: On 8.4.4 (12H1006), the post-install daemon may not run automatically."
+        if [[ $ipsw_openssh == 1 ]]; then
+            print "* If Cydia/packages do not appear after a reboot, SSH into the device (root/alpine) and run:"
+            print "    /bin/bash /var/atv/setup.sh"
+        else
+            print "* If Cydia/packages do not appear after a reboot, install OpenSSH and run /bin/bash /var/atv/setup.sh."
+        fi
+    fi
 }
 
 device_ramdisk() {
@@ -7864,8 +8505,20 @@ device_ramdisk() {
             case $getcomp in
                 "iBSS" | "iBEC" ) name="$getcomp.$hwmodel.RELEASE.dfu";;
                 "DeviceTree"    ) name="$getcomp.${device_model}ap.img3";;
-                "Kernelcache"   ) name="kernelcache.release.$hwmodel";;
+                "Kernelcache"   ) name="kernelcache.release.${hwmodel%ap}";;
             esac
+        fi
+        if [[ -z $name ]]; then
+            # Keys page may not list this component's filename (e.g. RestoreRamdisk); get it from BuildManifest
+            [[ -s BuildManifest.plist ]] || download_with_pzb "$ipsw_url" BuildManifest.plist
+            local bm_comp="$getcomp"
+            [[ $bm_comp == "RestoreRamdisk" ]] && bm_comp="RestoreRamDisk"
+            local bm_path
+            bm_path="$($PlistBuddy -c "Print BuildIdentities:0:Manifest:$bm_comp:Info:Path" BuildManifest.plist 2>/dev/null | tr -d '"')"
+            [[ -n $bm_path ]] && name="$(basename "$bm_path")"
+        fi
+        if [[ -z $name ]]; then
+            error "Failed to find filename for $getcomp in firmware keys or BuildManifest."
         fi
         [[ $name == *".dmg" ]] && name="${name%%.dmg*}.dmg"
 
@@ -7890,6 +8543,13 @@ device_ramdisk() {
         elif [[ $build_id == "14"* ]]; then
             cp $getcomp.orig $getcomp.dec
         else
+            if [[ -z $iv || -z $key ]]; then
+                local key_err="* Decryption keys for $getcomp are missing from the firmware keys page for build $build_id."
+                if [[ $device_type == AppleTV[23]* ]]; then
+                    key_err+=$'\n* For Apple TV, leave the ramdisk build blank to use the default 6.1.4 (10B809) ramdisk, which has all required keys.'
+                fi
+                error "Missing decryption keys for $getcomp ($build_id)." "$key_err"
+            fi
             "$dir/xpwntool" $getcomp.orig $getcomp.dec -iv $iv -k $key -decrypt
         fi
     done
@@ -13385,6 +14045,8 @@ for i in "$@"; do
         # general options
         "--debug"           ) set -x; debug_mode=1; menu_old=1;;
         "--disable-usbmuxd" ) device_disable_usbmuxd=1;;
+        "--disable-wsl-usb" ) wsl_disable_usb=1;;
+        "--wsl-busid="*     ) wsl_busid_arg="${i#*=}";;
         "--enable-sudoloop" ) device_disable_sudoloop=;;
         "--help"            ) display_help; exit;;
         "--no-color"        ) no_color=1;;

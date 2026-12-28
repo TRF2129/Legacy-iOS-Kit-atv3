@@ -40,6 +40,19 @@
 - [Data Management](https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/Data-Management) - Backup and restore, mount device, erase all content and settings
 - [Misc Utilities](https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/Misc-Utilities) - Pair device, export data and battery info, shutdown/restart device, and more
 
+## Running on WSL (Windows Subsystem for Linux)
+- Legacy iOS Kit can run inside WSL 2 and automatically pass through the Apple device plugged into Windows.
+- Requires **usbipd-win** on Windows (install with `winget install --interactive --exact dorssel.usbipd-win`) and a WSL 2 kernel with USB/IP support (run `wsl --update` if needed).
+- Just connect your iPhone/iPad/iPod to a USB port on Windows and run `./restore.sh` inside WSL as usual:
+    - The right Apple mobile device (`VID 05ac`, DFU/Recovery/Normal mode) is automatically found and attached to WSL over USB/IP. Non-Apple DFU devices are ignored.
+    - If multiple Apple devices are connected, you can choose one from the list, or pass `--wsl-busid=<busid>`.
+    - A background watcher automatically re-attaches the device when it reboots or switches between Normal, Recovery, and DFU modes, or if you plug it in after starting the script.
+    - The first time a device is shared (or if a standalone server must be started), Windows UAC prompts may appear on your desktop — click **Yes**. Subsequent runs and re-attaches do not need UAC.
+    - Since binding is persistent, run `usbipd unbind --busid <busid>` on Windows to give the device back to Windows/iTunes when done.
+- Options:
+    - `--wsl-busid=<busid>`: Specify the usbipd busid to attach instead of auto-selecting.
+    - `--disable-wsl-usb`: Disable automatic USB passthrough from Windows to WSL.
+
 ## Supported devices
 - [Identify your device here](https://ipsw.me/device-finder)
 - **iPhone 5C and iPad mini 3 devices are NOT supported by OTA downgrades**
