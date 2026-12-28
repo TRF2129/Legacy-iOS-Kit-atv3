@@ -1,24 +1,26 @@
 diff --git a/exploit.c b/exploit.c
-index bde417f..1f5b80a 100755
+index bde417f..54fbe05 100755
 --- a/exploit.c
 +++ b/exploit.c
-@@ -3,6 +3,15 @@
+@@ -3,11 +3,17 @@
  #include <stdio.h>
  #include <stdlib.h>
  #include <stddef.h>
 +#include <time.h>
 +
-+static void log_ts(const char* msg) {
-+    char tbuf[16];
-+    time_t now = time(NULL);
-+    strftime(tbuf, sizeof(tbuf), "%H:%M:%S", localtime(&now));
-+    fprintf(stderr, "[%s] %s\n", tbuf, msg);
-+    fflush(stderr);
-+}
  
  #include <include/libexploit.h>
  #include <include/payload_gen.h>
-@@ -409,24 +418,65 @@ usb_device_t checkm8_exploit(usb_device_t device) {
+ #include <include/exploit/shatter_payload.h>
+ 
++static void log_ts(const char* msg) {
++    usb_log_ts(msg);
++}
++
+ #ifdef DEBUG
+ #define debug(x, args...) printf("[DEBUG] "x"\n", ##args)
+ #else
+@@ -409,24 +415,65 @@ usb_device_t checkm8_exploit(usb_device_t device) {
      default_prog_cb(prog); // 98%
  
  #ifndef __APPLE__
@@ -61,7 +63,7 @@ index bde417f..1f5b80a 100755
 +        if(elapsed - last_report >= 5.0) {
 +            last_report = elapsed;
 +            char pbuf[256];
-+            snprintf(pbuf, sizeof(pbuf), "Still waiting... %ds elapsed, %ds left (unplug/replug micro-USB now if not done yet).", (int)elapsed, (int)(45.0 - elapsed + 0.5));
++            snprintf(pbuf, sizeof(pbuf), "Still waiting... %ds/%ds (%ds left). USB status: %s", (int)elapsed, 45, (int)(45.0 - elapsed + 0.5), usb_get_last_error());
 +            log_ts(pbuf);
 +        }
 +    }
@@ -89,7 +91,7 @@ index bde417f..1f5b80a 100755
      
      default_prog_cb(prog); // 100%
      debug("device is now in pwned DFU mode");
-@@ -1072,6 +1122,8 @@ void usage(char** argv) {
+@@ -1072,6 +1119,8 @@ void usage(char** argv) {
  }
  
  int main(int argc, char** argv) {
@@ -98,11 +100,65 @@ index bde417f..1f5b80a 100755
      if(argc >= 4 && !strcmp(argv[argc - 2], "--ecid")) {
          char *end = NULL;
          uint64_t ecid = strtoull(argv[argc - 1], &end, 0);
+diff --git a/include/usb.h b/include/usb.h
+index 6628aad..a05d69d 100755
+--- a/include/usb.h
++++ b/include/usb.h
+@@ -24,6 +24,8 @@ typedef struct usb_device_t{
+     unsigned char serial[256];
+ }* usb_device_t;
+ 
++void usb_log_ts(const char* msg);
++const char* usb_get_last_error();
+ void usb_init();
+ void usb_set_ecid(uint64_t ecid);
+ void usb_exit();
 diff --git a/usb.c b/usb.c
-index 491e1b3..5927329 100755
+index 491e1b3..84e77a2 100755
 --- a/usb.c
 +++ b/usb.c
-@@ -102,73 +102,81 @@ int usb_is_dfu(usb_device_t device) {
+@@ -3,7 +3,17 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <time.h> 
+-#include <sys/time.h> 
++#include <sys/time.h>
++#ifndef __MACH__
++#include <sys/ioctl.h>
++#include <sys/wait.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <linux/usbdevice_fs.h>
++#ifndef USBDEVFS_RESET
++#define USBDEVFS_RESET _IO('U', 20)
++#endif
++#endif
+ #ifdef __MACH__
+ #include <mach/clock.h>
+ #include <mach/mach.h>
+@@ -18,6 +28,21 @@
+ 
+ static libusb_context* usb_context;
+ static uint64_t selected_ecid;
++static char usb_last_err[256] = "device not yet enumerated on USB";
++
++void usb_log_ts(const char* msg) {
++    char tbuf[16];
++    time_t now = time(NULL);
++    struct tm tm_now;
++    localtime_r(&now, &tm_now);
++    strftime(tbuf, sizeof(tbuf), "%H:%M:%S", &tm_now);
++    fprintf(stderr, "[usb %s] %s\n", tbuf, msg);
++    fflush(stderr);
++}
++
++const char* usb_get_last_error() {
++    return usb_last_err;
++}
+ 
+ void usb_set_ecid(uint64_t ecid) {
+     selected_ecid = ecid;
+@@ -102,73 +127,86 @@ int usb_is_dfu(usb_device_t device) {
  
  usb_device_t usb_get_device_handle() {
      int ret;
@@ -136,6 +192,7 @@ index 491e1b3..5927329 100755
 +                break;
 +            }
 +            if(libusb_open(usb_device, &device->handle) != 0 || !device->handle) {
++                snprintf(usb_last_err, sizeof(usb_last_err), "Apple USB device found on bus, but libusb_open failed (busy/permissions)");
 +                free(device);
 +                continue;
 +            }
@@ -152,6 +209,7 @@ index 491e1b3..5927329 100755
 +                }
 +            }
 +            if(sret <= 0 || device->serial[0] == '\0') {
++                snprintf(usb_last_err, sizeof(usb_last_err), "Apple USB device found on bus, serial read failed/timed out (code %d) - device still booting or USB stack busy", sret);
 +                libusb_close(device->handle);
 +                free(device);
 +                continue;
@@ -162,10 +220,8 @@ index 491e1b3..5927329 100755
                  libusb_close(device->handle);
 -                device->handle = NULL;
 +                free(device);
-                 continue;
-             }
--            found = 1;
--            break;
++                continue;
++            }
 +
 +            device->mode = desc.idProduct;
 +            int active_cfg = -1;
@@ -185,10 +241,14 @@ index 491e1b3..5927329 100755
 +                }
 +            }
 +            if(!claimed) {
++                snprintf(usb_last_err, sizeof(usb_last_err), "Apple USB device found on bus, interface claim failed (another driver/process has it open)");
 +                libusb_close(device->handle);
 +                free(device);
-+                continue;
-+            }
+                 continue;
+             }
+-            found = 1;
+-            break;
++            snprintf(usb_last_err, sizeof(usb_last_err), "ok");
 +
 +            libusb_free_device_list(list, 1);
 +            return device;
@@ -200,6 +260,7 @@ index 491e1b3..5927329 100755
 -        return NULL;
 -    }
 -    device->mode = desc.idProduct;
++    snprintf(usb_last_err, sizeof(usb_last_err), "no matching Apple DFU/Recovery USB device visible on USB bus yet");
      libusb_free_device_list(list, 1);
 -    if(ret != 0){
 -        libusb_close(device->handle);
@@ -235,9 +296,64 @@ index 491e1b3..5927329 100755
  }
  
  void usb_close(usb_device_t device) {
-@@ -364,19 +372,18 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
+@@ -186,8 +224,52 @@ void usb_close(usb_device_t device) {
+ }
+ 
+ int usb_reset(usb_device_t device) {
++#ifdef __MACH__
+     int ret = libusb_reset_device(device->handle);
++    usb_log_ts("libusb_reset_device completed on macOS.");
+     return ret;
++#else
++    if(!device || !device->handle) return -1;
++    libusb_device *ldev = libusb_get_device(device->handle);
++    if(!ldev) { usb_log_ts("USB reset skipped: no device handle."); return -1; }
++    int busnum = libusb_get_bus_number(ldev);
++    int addr = libusb_get_device_address(ldev);
++    char devpath[64];
++    snprintf(devpath, sizeof(devpath), "/dev/bus/usb/%03d/%03d", busnum, addr);
++    usb_log_ts("Sending USB reset ioctl now (watchdog limit 6s before asking you to replug)...");
++
++    fflush(NULL);
++    pid_t pid = fork();
++    if(pid < 0) {
++        usb_log_ts("fork failed; falling back to direct libusb_reset_device.");
++        return libusb_reset_device(device->handle);
++    }
++    if(pid == 0) {
++        int fd = open(devpath, O_WRONLY);
++        if(fd < 0) _exit(200);
++        int ret = ioctl(fd, USBDEVFS_RESET, 0);
++        close(fd);
++        _exit(ret == 0 ? 0 : 201);
++    }
++    int waited_ms = 0;
++    int status = 0;
++    while(waited_ms < 6000) {
++        pid_t r = waitpid(pid, &status, WNOHANG);
++        if(r == pid) {
++            char msg[160];
++            int code = (WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
++            snprintf(msg, sizeof(msg), "USB reset ioctl returned (exit=%d, open/ioctl failed codes 200/201). Device should now re-enumerate.", code);
++            usb_log_ts(msg);
++            return (code == 0) ? 0 : -1;
++        }
++        usleep(50000);
++        waited_ms += 50;
++    }
++    kill(pid, SIGKILL);
++    waitpid(pid, &status, 0);
++    usb_log_ts("WATCHDOG TIMEOUT: USB reset blocked in kernel for 6s. ACTION: UNPLUG the USB (micro-USB) cable now, wait 3s, and plug it back in!");
++    return -1;
++#endif
+ }
+ 
+ int usb_get_status(usb_device_t device) {
+@@ -363,20 +445,28 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
+ }
  
  usb_device_t usb_reconnect(usb_device_t device, float wait) {
++    usb_log_ts("Closing old USB handle and scanning USB bus for device to reconnect...");
      usb_close(device);
 -    if(wait != 0){
 -        long start = get_nanos();
@@ -248,12 +364,20 @@ index 491e1b3..5927329 100755
 -    usb_device_t new_device = NULL;
 -    for(int i = 0; i < 5; i++){
 -        new_device = usb_get_device_handle();
-+    for(int i = 0; i < 60; i++){
++    for(int i = 0; i < 80; i++){
 +        usb_device_t new_device = usb_get_device_handle();
          if(new_device){
++            char msg[320];
++            snprintf(msg, sizeof(msg), "Reconnected to USB device (serial: %s). Continuing exploit...", new_device->serial);
++            usb_log_ts(msg);
              return new_device;
          }
 -        sleep(1);
++        if(i % 10 == 9) {
++            char msg[360];
++            snprintf(msg, sizeof(msg), "USB reconnect polling... still no openable device. Status: %s. If >5s, unplug/replug USB cable now.", usb_get_last_error());
++            usb_log_ts(msg);
++        }
 +        usleep(100000);
      }
      return NULL;

@@ -3125,7 +3125,9 @@ device_enter_mode() {
                 $primepwn
                 tool_pwned=$?
             elif [[ $tool == "ipwnder" ]]; then
-                logt "Running pwning tool ($ipwnder -p). Watch for timestamped messages below; unplug/replug micro-USB when asked."
+                logt "Running pwning tool ($ipwnder -p). Live console stream is ON (no silent output capture)."
+                print "* Watch for lines starting with '[usb HH:MM:SS]' — they report USB reset, re-enumeration status, and exact replug actions."
+                print "* If you see a WATCHDOG TIMEOUT or 'unplug/replug USB cable now' message: unplug micro-USB for 3s and plug it back in."
                 $wsl_to $ipwnder -p
                 tool_pwned=$?
             fi
