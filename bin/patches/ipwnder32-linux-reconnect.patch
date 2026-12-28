@@ -364,10 +364,10 @@ index 6628aad..7421cb5 100755
  int usb_reset(usb_device_t device);
  int usb_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_t b_request, uint16_t w_value, uint16_t w_index, unsigned char *data, uint16_t w_length, unsigned int timeout);
 diff --git a/usb.c b/usb.c
-index 491e1b3..5229909 100755
+index 491e1b3..57790fd 100755
 --- a/usb.c
 +++ b/usb.c
-@@ -3,7 +3,19 @@
+@@ -3,7 +3,11 @@
  #include <string.h>
  #include <unistd.h>
  #include <time.h> 
@@ -376,19 +376,11 @@ index 491e1b3..5229909 100755
 +#include <dirent.h>
 +#include <limits.h>
 +#ifndef __MACH__
-+#include <sys/ioctl.h>
-+#include <sys/wait.h>
-+#include <fcntl.h>
-+#include <signal.h>
-+#include <linux/usbdevice_fs.h>
-+#ifndef USBDEVFS_RESET
-+#define USBDEVFS_RESET _IO('U', 20)
-+#endif
 +#endif
  #ifdef __MACH__
  #include <mach/clock.h>
  #include <mach/mach.h>
-@@ -18,11 +30,82 @@
+@@ -18,11 +22,82 @@
  
  static libusb_context* usb_context;
  static uint64_t selected_ecid;
@@ -471,7 +463,7 @@ index 491e1b3..5229909 100755
  void usb_init() {
      libusb_init(&usb_context);
  }
-@@ -100,94 +183,160 @@ int usb_is_dfu(usb_device_t device) {
+@@ -100,93 +175,126 @@ int usb_is_dfu(usb_device_t device) {
      return device->mode == DFU_MODE;
  }
  
@@ -641,56 +633,22 @@ index 491e1b3..5229909 100755
  }
  
  int usb_reset(usb_device_t device) {
-+#ifdef __MACH__
++    if(!device || !device->handle) {
++        usb_log_ts("USB reset skipped: no device handle.");
++        return -1;
++    }
++    // Do not fork while libusb is active: parent and child share internal
++    // descriptors and can leave the context inconsistent. libusb's reset
++    // implementation handles interface release/reclaim on Linux.
++    usb_log_ts("Resetting device through libusb_reset_device...");
      int ret = libusb_reset_device(device->handle);
-+    usb_log_ts("libusb_reset_device completed on macOS.");
++    char msg[160];
++    snprintf(msg, sizeof(msg), "libusb_reset_device returned %d (%s).", ret, ret == 0 ? "success" : libusb_error_name(ret));
++    usb_log_ts(msg);
      return ret;
-+#else
-+    if(!device || !device->handle) return -1;
-+    libusb_device *ldev = libusb_get_device(device->handle);
-+    if(!ldev) { usb_log_ts("USB reset skipped: no device handle."); return -1; }
-+    int busnum = libusb_get_bus_number(ldev);
-+    int addr = libusb_get_device_address(ldev);
-+    char devpath[64];
-+    snprintf(devpath, sizeof(devpath), "/dev/bus/usb/%03d/%03d", busnum, addr);
-+    usb_log_ts("Sending USB reset ioctl now (watchdog limit 6s before asking you to replug)...");
-+
-+    fflush(NULL);
-+    pid_t pid = fork();
-+    if(pid < 0) {
-+        usb_log_ts("fork failed; falling back to direct libusb_reset_device.");
-+        return libusb_reset_device(device->handle);
-+    }
-+    if(pid == 0) {
-+        int fd = open(devpath, O_WRONLY);
-+        if(fd < 0) _exit(200);
-+        int ret = ioctl(fd, USBDEVFS_RESET, 0);
-+        close(fd);
-+        _exit(ret == 0 ? 0 : 201);
-+    }
-+    int waited_ms = 0;
-+    int status = 0;
-+    while(waited_ms < 6000) {
-+        pid_t r = waitpid(pid, &status, WNOHANG);
-+        if(r == pid) {
-+            char msg[160];
-+            int code = (WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
-+            snprintf(msg, sizeof(msg), "USB reset ioctl returned (exit=%d, open/ioctl failed codes 200/201). Device should now re-enumerate.", code);
-+            usb_log_ts(msg);
-+            return (code == 0) ? 0 : -1;
-+        }
-+        usleep(50000);
-+        waited_ms += 50;
-+    }
-+    kill(pid, SIGKILL);
-+    waitpid(pid, &status, 0);
-+    usb_log_ts("WATCHDOG TIMEOUT: USB reset blocked in kernel for 6s. ACTION: UNPLUG the USB (micro-USB) cable now, wait 3s, and plug it back in!");
-+    return -1;
-+#endif
  }
  
- int usb_get_status(usb_device_t device) {
-@@ -363,20 +512,25 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
+@@ -363,20 +471,25 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
  }
  
  usb_device_t usb_reconnect(usb_device_t device, float wait) {
