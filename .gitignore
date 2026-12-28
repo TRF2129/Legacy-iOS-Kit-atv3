@@ -18,3 +18,4 @@ resources/jailbreak/g1lbertJB/payload/Cydia.tar
 resources/jailbreak/g1lbertJB/var
 saved*/
 tmp*/
+__pycache__/
