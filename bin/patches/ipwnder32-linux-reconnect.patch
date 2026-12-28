@@ -1,8 +1,16 @@
 diff --git a/exploit.c b/exploit.c
-index bde417f..af0725b 100755
+index bde417f..1be6e1e 100755
 --- a/exploit.c
 +++ b/exploit.c
-@@ -409,24 +409,45 @@ usb_device_t checkm8_exploit(usb_device_t device) {
+@@ -3,6 +3,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <stddef.h>
++#include <time.h>
+ 
+ #include <include/libexploit.h>
+ #include <include/payload_gen.h>
+@@ -409,24 +410,50 @@ usb_device_t checkm8_exploit(usb_device_t device) {
      default_prog_cb(prog); // 98%
  
  #ifndef __APPLE__
@@ -15,7 +23,10 @@ index bde417f..af0725b 100755
 +    fprintf(stderr, "[*] Waiting up to 45 seconds for pwned DFU (PWND in serial number)...\n");
 +    usb_close(device);
 +    device = NULL;
-+    for(int tries = 0; tries < 90; tries++) {
++    struct timespec ts_start, ts_now;
++    clock_gettime(CLOCK_MONOTONIC, &ts_start);
++    double elapsed = 0.0;
++    for(int tries = 0; elapsed < 45.0; tries++) {
 +        usb_device_t dev_now = usb_get_device_handle();
 +        if(dev_now) {
 +            if(usb_is_pwned_dfu(dev_now)) {
@@ -29,6 +40,8 @@ index bde417f..af0725b 100755
 +            usb_close(dev_now);
 +        }
 +        usleep(500000);
++        clock_gettime(CLOCK_MONOTONIC, &ts_now);
++        elapsed = (double)(ts_now.tv_sec - ts_start.tv_sec) + (double)(ts_now.tv_nsec - ts_start.tv_nsec) / 1000000000.0;
 +    }
 +    prog += 1;
 +#else
@@ -54,10 +67,10 @@ index bde417f..af0725b 100755
      default_prog_cb(prog); // 100%
      debug("device is now in pwned DFU mode");
 diff --git a/usb.c b/usb.c
-index 491e1b3..da4baa3 100755
+index 491e1b3..5927329 100755
 --- a/usb.c
 +++ b/usb.c
-@@ -102,73 +102,75 @@ int usb_is_dfu(usb_device_t device) {
+@@ -102,73 +102,81 @@ int usb_is_dfu(usb_device_t device) {
  
  usb_device_t usb_get_device_handle() {
      int ret;
@@ -97,10 +110,13 @@ index 491e1b3..da4baa3 100755
 +            libusb_set_auto_detach_kernel_driver(device->handle, 1);
 +
 +            int sret = -1;
-+            for(int sr = 0; sr < 5 && sret < 0; sr++) {
++            for(int sr = 0; sr < 3 && sret < 0; sr++) {
 +                sret = libusb_get_string_descriptor_ascii(device->handle, desc.iSerialNumber, device->serial, 255);
++                if(sret == LIBUSB_ERROR_NO_DEVICE) {
++                    break;
++                }
 +                if(sret < 0) {
-+                    usleep(100000);
++                    usleep(50000);
 +                }
 +            }
 +            if(sret <= 0 || device->serial[0] == '\0') {
@@ -120,7 +136,10 @@ index 491e1b3..da4baa3 100755
 -            break;
 +
 +            device->mode = desc.idProduct;
-+            libusb_set_configuration(device->handle, 1);
++            int active_cfg = -1;
++            if(libusb_get_configuration(device->handle, &active_cfg) != 0 || active_cfg != 1) {
++                libusb_set_configuration(device->handle, 1);
++            }
 +            int claimed = 0;
 +            if(device->mode > RECOVERY_MODE_2) {
 +                if(libusb_claim_interface(device->handle, 1) == 0) {
@@ -184,7 +203,7 @@ index 491e1b3..da4baa3 100755
  }
  
  void usb_close(usb_device_t device) {
-@@ -364,19 +366,18 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
+@@ -364,19 +372,18 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
  
  usb_device_t usb_reconnect(usb_device_t device, float wait) {
      usb_close(device);
