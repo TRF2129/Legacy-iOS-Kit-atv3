@@ -3125,10 +3125,14 @@ device_enter_mode() {
                 $primepwn
                 tool_pwned=$?
             elif [[ $tool == "ipwnder" ]]; then
-                logt "Running pwning tool ($ipwnder -p). Live console stream is ON (no silent output capture)."
-                print "* Watch for lines starting with '[usb HH:MM:SS]' — they report USB reset, re-enumeration status, and exact replug actions."
-                print "* If you see a WATCHDOG TIMEOUT or 'unplug/replug USB cable now' message: unplug micro-USB for 3s and plug it back in."
-                $wsl_to $ipwnder -p
+                logt "Running pwning tool (ipwnder -p). Live console stream is ON (no silent output capture)."
+                if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
+                    print "* AppleTV3,2: running pwnedDFU as root (required for raw USB/hub reset on Linux)."
+                    print "* Watch '[usb HH:MM:SS]' lines for reset, enumeration status, and explicit replug/timeout actions."
+                    $wsl_to $sudo "$dir/pwnedDFU" -p
+                else
+                    $wsl_to $ipwnder -p
+                fi
                 tool_pwned=$?
             fi
             logt "Pwning tool ($tool) exited with code $tool_pwned. Checking device USB mode..."

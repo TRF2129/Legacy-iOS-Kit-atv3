@@ -1,5 +1,5 @@
 diff --git a/exploit.c b/exploit.c
-index bde417f..8a66ec9 100755
+index bde417f..76b9fc9 100755
 --- a/exploit.c
 +++ b/exploit.c
 @@ -3,11 +3,17 @@
@@ -20,7 +20,7 @@ index bde417f..8a66ec9 100755
  #ifdef DEBUG
  #define debug(x, args...) printf("[DEBUG] "x"\n", ##args)
  #else
-@@ -210,7 +216,210 @@ int get_exploit_configuration(uint16_t cpid, uint16_t* large_leak, uint16_t* hol
+@@ -210,7 +216,215 @@ int get_exploit_configuration(uint16_t cpid, uint16_t* large_leak, uint16_t* hol
      }
  }
  
@@ -75,12 +75,17 @@ index bde417f..8a66ec9 100755
 +    double elapsed = 0.0;
 +    double last_log = -2.0;
 +    char non_dfu_msg[200] = "";
++    int rebind_done = 0;
 +    while(elapsed < timeout_sec) {
 +        usb_device_t d = usb_get_device_handle();
 +        if(d) {
 +            if(usb_is_dfu(d)) return d;
 +            snprintf(non_dfu_msg, sizeof(non_dfu_msg), "FOUND Apple device but it is NOT in DFU mode (serial: %.80s) - put it in DFU mode!", d->serial);
 +            usb_close(d);
++        }
++        if(elapsed > 5.0 && !rebind_done) {
++            rebind_done = 1;
++            usb_hub_port_rebind_8947(d);
 +        }
 +        usleep(2000);
 +        clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -231,7 +236,7 @@ index bde417f..8a66ec9 100755
      LOG("*** based on checkm8 exploit by axi0mX\n");
      LOG("**  pwned dfu for 32-bit devices based on belladonna by synackuk\n");
      LOG("**  improved by dora2_yururi\n");
-@@ -409,24 +618,65 @@ usb_device_t checkm8_exploit(usb_device_t device) {
+@@ -409,24 +623,65 @@ usb_device_t checkm8_exploit(usb_device_t device) {
      default_prog_cb(prog); // 98%
  
  #ifndef __APPLE__
@@ -302,7 +307,7 @@ index bde417f..8a66ec9 100755
      
      default_prog_cb(prog); // 100%
      debug("device is now in pwned DFU mode");
-@@ -1072,6 +1322,8 @@ void usage(char** argv) {
+@@ -1072,6 +1327,8 @@ void usage(char** argv) {
  }
  
  int main(int argc, char** argv) {
@@ -312,28 +317,31 @@ index bde417f..8a66ec9 100755
          char *end = NULL;
          uint64_t ecid = strtoull(argv[argc - 1], &end, 0);
 diff --git a/include/usb.h b/include/usb.h
-index 6628aad..a05d69d 100755
+index 6628aad..96a5b3c 100755
 --- a/include/usb.h
 +++ b/include/usb.h
-@@ -24,6 +24,8 @@ typedef struct usb_device_t{
+@@ -24,6 +24,9 @@ typedef struct usb_device_t{
      unsigned char serial[256];
  }* usb_device_t;
  
 +void usb_log_ts(const char* msg);
++void usb_hub_port_rebind_8947(usb_device_t device);
 +const char* usb_get_last_error();
  void usb_init();
  void usb_set_ecid(uint64_t ecid);
  void usb_exit();
 diff --git a/usb.c b/usb.c
-index 491e1b3..ccbeb80 100755
+index 491e1b3..99cfaff 100755
 --- a/usb.c
 +++ b/usb.c
-@@ -3,7 +3,17 @@
+@@ -3,7 +3,19 @@
  #include <string.h>
  #include <unistd.h>
  #include <time.h> 
 -#include <sys/time.h> 
 +#include <sys/time.h>
++#include <dirent.h>
++#include <limits.h>
 +#ifndef __MACH__
 +#include <sys/ioctl.h>
 +#include <sys/wait.h>
@@ -347,7 +355,7 @@ index 491e1b3..ccbeb80 100755
  #ifdef __MACH__
  #include <mach/clock.h>
  #include <mach/mach.h>
-@@ -18,6 +28,21 @@
+@@ -18,11 +30,82 @@
  
  static libusb_context* usb_context;
  static uint64_t selected_ecid;
@@ -369,7 +377,68 @@ index 491e1b3..ccbeb80 100755
  
  void usb_set_ecid(uint64_t ecid) {
      selected_ecid = ecid;
-@@ -102,73 +127,84 @@ int usb_is_dfu(usb_device_t device) {
+ }
+ 
++
++void usb_hub_port_rebind_8947(usb_device_t device) {
++#ifndef __MACH__
++    (void)device;
++    const char* base = "/sys/bus/usb/devices";
++    DIR* d = opendir(base);
++    if(!d) {
++        usb_log_ts("Cannot open /sys/bus/usb/devices to reset USB port. ACTION: unplug micro-USB for 3s and plug back in.");
++        return;
++    }
++    struct dirent* de;
++    char sysdev[128] = "";
++    while((de = readdir(d))) {
++        if(de->d_name[0] == '.') continue;
++        char p[PATH_MAX], vend[32], prod[32];
++        snprintf(p, sizeof(p), "%s/%s/idVendor", base, de->d_name);
++        FILE* f = fopen(p, "r");
++        if(!f) continue;
++        if(!fgets(vend, sizeof(vend), f)) { fclose(f); continue; }
++        fclose(f);
++        snprintf(p, sizeof(p), "%s/%s/idProduct", base, de->d_name);
++        f = fopen(p, "r");
++        if(!f) continue;
++        if(!fgets(prod, sizeof(prod), f)) { fclose(f); continue; }
++        fclose(f);
++        vend[strcspn(vend, "\r\n")] = 0;
++        prod[strcspn(prod, "\r\n")] = 0;
++        if(strcmp(vend, "05ac") == 0 && strcmp(prod, "1227") == 0) {
++            snprintf(sysdev, sizeof(sysdev), "%s", de->d_name);
++            break;
++        }
++    }
++    closedir(d);
++    if(!sysdev[0]) {
++        usb_log_ts("DFU sysfs device not enumerated at all (USBDEVFS reset may have failed). Please physically unplug/replug Apple TV USB.");
++        return;
++    }
++    char auth[PATH_MAX];
++    snprintf(auth, sizeof(auth), "%s/%s/authorized", base, sysdev);
++    FILE* f = fopen(auth, "r+");
++    if(!f) {
++        usb_log_ts("Cannot write USB 'authorized' node (needs root) - run pwnedDFU as root or physically replug cable.");
++        return;
++    }
++    usb_log_ts("Performing software hub port power cycle via sysfs authorized=0/1 to recover DFU enumeration...");
++    if(fputs("0", f) < 0) { fclose(f); usb_log_ts("Failed to write authorized=0 (permission denied)."); return; }
++    fflush(f);
++    usleep(1000000);
++    rewind(f);
++    if(fputs("1", f) < 0) { fclose(f); usb_log_ts("Failed to write authorized=1 (permission denied)."); return; }
++    fclose(f);
++    usleep(1500000);
++    usb_log_ts("Software hub port rebind complete; rescanning for DFU...");
++#endif
++}
++
+ void usb_init() {
+     libusb_init(&usb_context);
+ }
+@@ -102,73 +185,84 @@ int usb_is_dfu(usb_device_t device) {
  
  usb_device_t usb_get_device_handle() {
      int ret;
@@ -424,8 +493,10 @@ index 491e1b3..ccbeb80 100755
                  libusb_close(device->handle);
 -                device->handle = NULL;
 +                free(device);
-+                continue;
-+            }
+                 continue;
+             }
+-            found = 1;
+-            break;
 +
 +            device->mode = desc.idProduct;
 +            int active_cfg = -1;
@@ -451,10 +522,8 @@ index 491e1b3..ccbeb80 100755
 +                snprintf(usb_last_err, sizeof(usb_last_err), "Apple device (05ac:%04x) found on bus, serial OK, but interface claim failed: ret=%d (%s) - another process holds interface (e.g. usbmuxd/iproxy/prev process)", desc.idProduct, cret, libusb_error_name(cret));
 +                libusb_close(device->handle);
 +                free(device);
-                 continue;
-             }
--            found = 1;
--            break;
++                continue;
++            }
 +            snprintf(usb_last_err, sizeof(usb_last_err), "ok");
 +
 +            libusb_free_device_list(list, 1);
@@ -504,7 +573,7 @@ index 491e1b3..ccbeb80 100755
  }
  
  void usb_close(usb_device_t device) {
-@@ -186,8 +222,52 @@ void usb_close(usb_device_t device) {
+@@ -186,8 +280,52 @@ void usb_close(usb_device_t device) {
  }
  
  int usb_reset(usb_device_t device) {
@@ -557,7 +626,7 @@ index 491e1b3..ccbeb80 100755
  }
  
  int usb_get_status(usb_device_t device) {
-@@ -363,20 +443,28 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
+@@ -363,20 +501,28 @@ int usb_async_ctrl_transfer(usb_device_t device, uint8_t bm_request_type, uint8_
  }
  
  usb_device_t usb_reconnect(usb_device_t device, float wait) {
