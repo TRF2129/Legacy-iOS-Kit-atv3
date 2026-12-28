@@ -3110,6 +3110,16 @@ device_enter_mode() {
 
             device_enter_mode DFU
 
+            # Do not trust a cached device_mode: checkm8 requires SecureROM DFU now.
+            if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]] && ! lsusb 2>/dev/null | grep -q "05ac:1227"; then
+                warn "AppleTV3,2 is not currently in DFU mode; starting the Apple TV DFU helper..."
+                device_mode=
+                device_dfuhelper
+            fi
+            if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]] && ! lsusb 2>/dev/null | grep -q "05ac:1227"; then
+                error "AppleTV3,2 is not in DFU mode (05ac:1227). Re-enter DFU and try again."
+            fi
+
             tool="gaster"
             if [[ $device_proc == 4 ]]; then
                 tool="primepwn"
@@ -3172,44 +3182,9 @@ device_enter_mode() {
                 $primepwn
                 tool_pwned=$?
             elif [[ $tool == "ipwnder" ]]; then
-                if [[ $device_type == "AppleTV3,2" && $platform == "linux" && -n $(command -v python3) && -s ../resources/ipwndfu/checkm8.py ]]; then
-                    logt "Running official axi0mX ipwndfu (Python) for AppleTV3,2 (exact iBoot-1458.2 reference exploit)..."
-                    print "* Official ipwndfu now handles pwned DFU for AppleTV3,2 on Linux, with timestamped console output."
-                    $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
-                    tool_pwned=$?
-                    # After the exploit's final USB reset, watch what the device actually
-                    # does: re-enter SecureROM DFU (05ac:1227) within seconds if the heap
-                    # corruption landed and the payload rebooted it, or come back as another
-                    # 05ac PID (Recovery/normal mode) - or not at all - if it did not take.
-                    if [[ $tool_pwned != 0 ]]; then
-                        local dwait=0
-                        local usb_pid
-                        while (( dwait < 15 )); do
-                            usb_pid="$(lsusb 2>/dev/null | grep -o '05ac:12[0-9a-f][0-9a-f]' | head -1 | cut -d: -f2)"
-                            if [[ $usb_pid == "1227" ]]; then
-                                logt "Device re-entered DFU mode after \${dwait}s - retrying official ipwndfu once..."
-                                $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
-                                tool_pwned=$?
-                                break
-                            elif [[ -n $usb_pid ]]; then
-                                warn "Device re-enumerated as 05ac:$usb_pid (not DFU) after ipwndfu failure - the exploit did not take, the device rebooted out of DFU."
-                                break
-                            fi
-                            sleep 1
-                            ((dwait++))
-                        done
-                        if [[ $dwait -ge 15 && -z $usb_pid ]]; then
-                            warn "Device did not re-enumerate at all within 15s after ipwndfu failure."
-                            warn "It may have hung mid-reboot: unplug/replug the cable, then re-enter DFU and try again."
-                        fi
-                        if [[ $tool_pwned != 0 ]] && lsusb 2>/dev/null | grep -q "05ac:1227"; then
-                            warn "Official ipwndfu failed (code $tool_pwned). Falling back to C pwnedDFU..."
-                            $wsl_to $sudo "$dir/pwnedDFU" -p
-                            tool_pwned=$?
-                        fi
-                    fi
-                elif [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
-                    logt "Running pwning tool (pwnedDFU -p) as root on Linux for AppleTV3,2."
+                if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
+                    # Native S5L8947 path that previously reached the ramdisk.
+                    logt "Running native pwnedDFU -p as root for AppleTV3,2..."
                     $wsl_to $sudo "$dir/pwnedDFU" -p
                     tool_pwned=$?
                 else
