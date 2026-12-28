@@ -353,6 +353,10 @@ select_yesno() {
     return $res
 }
 
+logt() {
+    log "[$(date +%H:%M:%S)] $1"
+}
+
 wsl_detect() {
     [[ $OSTYPE == "linux"* ]] || return 1
     grep -qiE "microsoft|wsl" /proc/sys/kernel/osrelease /proc/version 2>/dev/null
@@ -682,6 +686,7 @@ wsl_attach_busid() {
 
     # Try the standard usbipd attach if the VBoxUsbMon-based Windows service is healthy
     if [[ $wsl_has_vboxusbmon == 1 ]]; then
+        [[ $wsl_noninteractive != 1 ]] && logt "STEP [WSL-USB]: Trying standard 'usbipd attach --wsl --busid $busid'..."
         [[ $shared != 1 ]] && wsl_bind_device "$busid" 0 "$sn"
         timeout 40 "$wsl_usbipd" attach --wsl --busid "$busid" >"$wsl_saved_dir/wsl_usbip.log" 2>&1
         local i=0
@@ -708,6 +713,7 @@ wsl_attach_busid() {
         [[ $wsl_noninteractive != 1 ]] && warn "usbip client binary not found."
         return 1
     fi
+    [[ $wsl_noninteractive != 1 ]] && logt "STEP [WSL-USB]: Attaching via direct USB/IP from $wsl_host_ip (busid $busid)..."
 
     # Remove any stale local vhci port and stale server-side export before attaching
     wsl_detach_local_busid "$busid" "$sn"
@@ -836,7 +842,7 @@ wsl_setup_usb() {
     [[ $is_wsl == 1 ]] || return 0
     [[ $wsl_disable_usb == 1 || $device_argmode == "none" ]] && return 0
 
-    log "WSL detected. Setting up automatic USB connection from Windows (usbipd-win)..."
+    logt "STEP [WSL]: Detected WSL environment. Starting automatic USB passthrough from Windows via usbipd-win..."
     if ! wsl_init_vars; then
         warn "usbipd-win was not found on Windows; USB passthrough cannot be set up automatically."
         print "* Install usbipd-win from a Windows PowerShell window with:"
@@ -862,20 +868,22 @@ wsl_setup_usb() {
         row="$(wsl_dev_info "$wsl_target_busid")"
         pid="$(echo "$row" | cut -f2)"
         desc="$(echo "$row" | cut -f6-)"
-        log "Target device on Windows: busid $wsl_target_busid (${pid:-unknown} $desc)"
+        logt "Found target device on Windows: busid $wsl_target_busid (05ac:${pid:-unknown} - $desc)"
         wsl_noninteractive=0
+        logt "Attempting to attach busid $wsl_target_busid into WSL now (if UAC prompts appear on Windows, click Yes)..."
         if wsl_attach_busid "$wsl_target_busid"; then
-            log "Apple device is now connected to WSL."
+            logt "SUCCESS: Apple device attached and visible inside WSL. Starting background auto-attach watcher..."
             [[ -n $(command -v lsusb && lsusb -d 05ac: 2>/dev/null) ]] && print "* USB: $(lsusb -d 05ac: | head -1)"
-            print "* Note: if you want iTunes/Windows to use the device again later, run on Windows:"
-            print "    usbipd unbind --busid $wsl_target_busid"
+            print "* Note: to give the device back to Windows/iTunes later, run on Windows: usbipd unbind --busid $wsl_target_busid"
         else
-            warn "Could not connect the device right now. Will keep retrying in the background."
-            print "* Make sure the device is plugged into Windows and try unplugging/replugging it."
+            warn "Could not attach device right now. A background watcher will keep retrying every few seconds."
+            print "* [ACTION] Check that the device is visible on Windows (usbipd list) and not stuck as 'Invalid Device Descriptor'."
+            print "* [ACTION] If it says Invalid Device Descriptor or error state, unplug and replug the cable on Windows (power cycle Apple TV)."
             [[ -s $wsl_saved_dir/wsl_usbip.log ]] && cat "$wsl_saved_dir/wsl_usbip.log"
         fi
     else
-        warn "No Apple USB device found on Windows yet. Will auto-connect once one is plugged in."
+        warn "No Apple USB device found on Windows yet. Watcher will auto-connect it as soon as you plug it in."
+        print "* [ACTION] Plug your iPhone/iPad/iPod/Apple TV into a USB port on Windows now."
     fi
 
     wsl_usb_watcher &
@@ -2956,13 +2964,14 @@ device_enter_mode() {
                 check=$?
             fi
             if [[ $check == 0 ]]; then
-                log "Running kloader"
+                logt "Running kloader on device via SSH (device screen will go black and disconnect from SSH)..."
                 $ssh -t -p $ssh_port root@127.0.0.1 "bash /tmp/kloaders"
+                logt "kloader command returned. Preparing to watch for device in kDFU mode..."
                 if [[ $opt != "kloader_axi0mX" ]]; then
                     if [[ $device_type == AppleTV* ]]; then
-                        print "* Unplug the micro-USB cable for a few seconds, then plug it back in."
+                        print ">>> [ACTION] NOW: Unplug micro-USB cable from Apple TV, wait 3 seconds, plug it back in."
                     else
-                        print "* Unplug and replug your device now (or press home/power button)"
+                        print ">>> [ACTION] NOW: Unplug and replug USB cable (or press home/power button) if device screen is black."
                     fi
                 fi
             else
@@ -2996,27 +3005,31 @@ device_enter_mode() {
             fi
             # Poll with proper delays instead of 5 rapid checks; ~60s total window for replug + re-enumeration
             local max_polls=$(( attempts * 24 ))
-            local prompt_every=$(( max_polls / 4 ))
+            local max_seconds=$(( max_polls / 2 ))
+            local last_report=-5
+            local elapsed_s=0
+            logt "Monitoring USB for kDFU device for up to ${max_seconds}s (checking every 0.5s)..."
             while (( attempt <= max_polls )); do
                 if [[ $($irecovery -q 2>/dev/null | awk '/^MODE:/ {print $2}') == "DFU" ]]; then
                     device_in=1
                 fi
                 if [[ $device_in == 1 ]]; then
-                    log "Found device in kDFU mode."
+                    logt "SUCCESS: Device found in kDFU mode after ${elapsed_s}s. Continuing..."
                     device_mode="DFU"
                     break
                 fi
                 if [[ $opt != "kloader_axi0mX" ]]; then
-                    if (( (attempt - 1) % prompt_every == 0 )); then
-                        if [[ $device_type == AppleTV* ]]; then
-                            print "* Waiting for kDFU device ($(( (attempt - 1) / 2 ))s) - unplug the micro-USB cable for a few seconds, then plug it back in."
-                        else
-                            print "* Waiting for kDFU device ($(( (attempt - 1) / 2 ))s) - unplug and replug your device now (or press home/power button)."
+                    elapsed_s=$(( (attempt - 1) / 2 ))
+                    if (( elapsed_s - last_report >= 5 )); then
+                        last_report=$elapsed_s
+                        logt "Waiting for kDFU... ${elapsed_s}s/${max_seconds}s elapsed ($(( max_seconds - elapsed_s ))s remaining)."
+                        if (( elapsed_s >= 10 && elapsed_s % 15 == 0 )); then
+                            print "* [ACTION] If device screen is still black and not detected, unplug micro-USB/cable for 3s and plug back in."
                         fi
                     fi
                     sleep 0.5
                 else
-                    print "* Keep the device plugged in"
+                    logt "Running kloader again via Wi-Fi SSH ($port $ip)..."
                     $ssh -t $port root@$ip "bash /tmp/kloaders"
                     sleep 1
                 fi
@@ -3191,12 +3204,14 @@ device_enter_mode() {
                 $primepwn
                 tool_pwned=$?
             elif [[ $tool == "ipwnder" ]]; then
+                logt "Running pwning tool ($ipwnder -p). Watch for timestamped messages below; unplug/replug micro-USB when asked."
                 $wsl_to $ipwnder -p
                 tool_pwned=$?
             fi
+            logt "Pwning tool ($tool) exited with code $tool_pwned. Checking device USB mode..."
             sleep 1
 
-            log "Checking for device"
+            logt "Querying device with irecovery -q..."
             local idi_output="$($irecovery -q)"
             irec_pwned=$(echo "$idi_output" | grep -c "PWND")
             device_pwnd="$(echo "$idi_output" | awk '/^PWND/ {print $2}')"
@@ -3206,10 +3221,11 @@ device_enter_mode() {
                 device_pwnerror
             fi
             if [[ -n $device_pwnd ]]; then
-                log "Found device in pwned DFU mode."
-                print "* Pwned: $device_pwnd"
+                logt "SUCCESS: Device is now in pwned DFU mode (PWND: $device_pwnd)."
                 if [[ $device_proc == 6 ]]; then
+                    logt "Next step: Sending patched iBSS to device (device_send_unpacked_ibss)..."
                     device_send_unpacked_ibss
+                    logt "iBSS step complete."
                 fi
             elif [[ $device_proc == 6 ]]; then
                 device_srtg="$(echo "$idi_output" | awk '/^SRTG/ {print $2}')"
@@ -8317,12 +8333,23 @@ device_ramdisk64() {
     device_sshpass alpine
 
     local found
-    log "Waiting for device..."
-    print "* You may need to unplug and replug your device."
+    local ssh_wait=0
+    logt "Boot command sent. Waiting for SSH daemon inside SSH ramdisk (may take 15-60s)..."
+    print "* Keep device plugged in. You should NOT normally need to unplug/replug; status updates print every 10s."
     while [[ $found != 1 ]]; do
-        found=$($ssh -p $ssh_port root@127.0.0.1 "echo 1")
+        found=$($ssh -p $ssh_port root@127.0.0.1 "echo 1" 2>/dev/null)
+        [[ $found == 1 ]] && break
+        if (( ssh_wait % 10 == 0 )); then
+            logt "Waiting for ramdisk SSH... ${ssh_wait}s elapsed."
+            if [[ -n $iproxy_pid ]] && ! kill -0 $iproxy_pid 2>/dev/null; then
+                warn "iproxy process exited — restarting iproxy automatically..."
+                device_iproxy no-logging
+            fi
+        fi
+        ((ssh_wait+=2))
         sleep 2
     done
+    logt "SSH connected to ramdisk after ${ssh_wait}s."
 
     case $1 in
         "getversion" ) device_datetime_cmd;;
@@ -8346,27 +8373,30 @@ device_jailbreak_atv() {
     local vers
     local build
     local untether
+    logt "STEP [Jailbreak-ATV]: Connected to SSH ramdisk. Reading installed firmware version..."
     device_ramdisk_iosvers
     vers=$device_vers
     build=$device_build
-    log "$device_type is on iOS $vers-$build"
+    logt "Apple TV is running $vers ($build)."
 
     if [[ -n $($ssh -p $ssh_port root@127.0.0.1 "ls /mnt1/bin/bash 2>/dev/null") ]]; then
-        log "Mounting data partition"
+        logt "Mounting data partition..."
         $ssh -t -p $ssh_port root@127.0.0.1 "mount.sh pv"
-        warn "Your device seems to be already jailbroken. Cannot continue jailbreaking."
+        warn "Your device seems to be already jailbroken (/mnt1/bin/bash found). Skipping re-jailbreak."
         if [[ $ipsw_openssh == 1 ]]; then
-            log "Will try installing OpenSSH anyway..."
+            logt "Installing OpenSSH packages anyway..."
             device_send_rdtar sshdeb.tar
             device_send_rdtar openssh.tar gz
             device_send_rdtar openssl.tar gz
         fi
-        log "Rebooting"
+        logt "Rebooting device..."
         $ssh -p "$ssh_port" root@127.0.0.1 "reboot_bak"
+        logt "Done. Unplug micro-USB and power-cycle the Apple TV to boot normally."
         return
     fi
 
     # Download Apple TV bootstrap/setup/untether files and set $atv
+    logt "STEP 1/6: Checking/downloading Apple TV bootstrap and untether resources (atv.zip)..."
     ipsw_prepare_atv
 
     case $build in
@@ -8378,55 +8408,73 @@ device_jailbreak_atv() {
         ;;
     esac
 
-    # untether var must be set by now
     if [[ -z $untether ]]; then
-        warn "iOS $vers is not supported for jailbreaking with SSHRD."
+        warn "Firmware $vers ($build) is not supported for SSHRD jailbreak. Only 8.4.4 (12H1006) and 6.1.4 (10B809) are supported."
+        print "* Next step: Restore/Downgrade your Apple TV to 8.4.4 (12H1006) first, then run Jailbreak Device."
         $ssh -p $ssh_port root@127.0.0.1 "reboot_bak"
         return
     fi
-    log "Nice, iOS $vers is compatible."
+    logt "Firmware $vers ($build) is supported. Untether to install: $untether"
 
-    log "Mounting data partition"
+    logt "STEP 2/6: Mounting data partition (mount.sh pv -> /mnt1/private/var)..."
     $ssh -t -p $ssh_port root@127.0.0.1 "mount.sh pv"
 
-    # do stuff
+    logt "STEP 3/6: Installing matching fstab..."
     case $vers in
         8.* ) device_send_rdtar fstab8.tar;;
         6.* ) device_send_rdtar fstab_rw.tar;;
+        *   ) warn "Unexpected version $vers; skipping fstab update.";;
     esac
 
-    # Upload and extract untether, bootstrap, and setup (data partition is mounted at /mnt1/private/var via mount.sh pv)
-    log "Extracting $untether"
+    logt "STEP 4/6: Uploading and extracting untether ($untether), bootstrap, and post-install setup..."
+    local rd_fail=
     cp "$atv/$untether" $jelbrek/ || error "Missing $untether. Please re-run the script to re-download Apple TV resources."
-    device_send_rdtar "$untether"
+    device_send_rdtar "$untether" || rd_fail=1
     rm -f $jelbrek/"$untether"
 
     cp "$atv/atv-bootstrap.tar" $jelbrek/ || error "Missing atv-bootstrap.tar. Please re-run the script to re-download Apple TV resources."
-    device_send_rdtar atv-bootstrap.tar
+    device_send_rdtar atv-bootstrap.tar || rd_fail=1
     rm -f $jelbrek/atv-bootstrap.tar
 
     cp "$atv/atv-setup.tar" $jelbrek/ || error "Missing atv-setup.tar. Please re-run the script to re-download Apple TV resources."
-    device_send_rdtar atv-setup.tar
+    device_send_rdtar atv-setup.tar || rd_fail=1
     rm -f $jelbrek/atv-setup.tar
 
-    # extras extraction
+    logt "STEP 5/6: Installing OpenSSH extras (ipsw_openssh=$ipsw_openssh)..."
     if [[ $ipsw_openssh == 1 ]]; then
-        device_send_rdtar sshdeb.tar
-        device_send_rdtar openssh.tar gz
-        device_send_rdtar openssl.tar gz
+        device_send_rdtar sshdeb.tar || rd_fail=1
+        device_send_rdtar openssh.tar gz || rd_fail=1
+        device_send_rdtar openssl.tar gz || rd_fail=1
     fi
 
-    log "Rebooting"
+    logt "Verifying jailbreak files on device filesystem..."
+    if [[ -z $($ssh -p $ssh_port root@127.0.0.1 "ls /mnt1/private/var/atv/setup.sh 2>/dev/null") ]]; then
+        rd_fail=1
+        warn "setup.sh not found on data partition — file extraction may have failed."
+    fi
+    if [[ -n $rd_fail ]]; then
+        warn "One or more package extractions reported errors (see tar output above). You can still try running /var/atv/setup.sh over SSH after reboot."
+    else
+        logt "Verification OK: setup.sh and packages are in place on the device."
+    fi
+
+    logt "STEP 6/6: Rebooting Apple TV now..."
     $ssh -p $ssh_port root@127.0.0.1 "reboot_bak"
 
-    log "Cool, done and jailbroken (hopefully)"
+    echo
+    logt "Jailbreak installation finished. What to do next:"
+    print "* 1. Unplug the micro-USB cable from the Apple TV and power-cycle it if needed so it boots normally."
+    print "* 2. Give it a couple of minutes to boot and let post-install run (do not unplug power during first boot)."
     if [[ $build == "12H1006" ]]; then
-        print "* Note: On 8.4.4 (12H1006), the post-install daemon may not run automatically."
+        print "* 3. On 8.4.4 (12H1006), the post-install LaunchDaemon often does not auto-run."
         if [[ $ipsw_openssh == 1 ]]; then
-            print "* If Cydia/packages do not appear after a reboot, SSH into the device (root/alpine) and run:"
-            print "    /bin/bash /var/atv/setup.sh"
+            print "*    Connect the Apple TV to Ethernet/Wi-Fi, find its IP in Settings -> General -> Network, then on this PC run:"
+            print "        ssh root@<APPLETV_IP>   (password: alpine)"
+            print "    And inside SSH run:"
+            print "        /bin/bash /var/atv/setup.sh"
+            print "    Let it finish installing Cydia/Kodi, then reboot again (may take 5-10 minutes total)."
         else
-            print "* If Cydia/packages do not appear after a reboot, install OpenSSH and run /bin/bash /var/atv/setup.sh."
+            print "*    Install OpenSSH (or re-run Jailbreak Device) and SSH in to run: /bin/bash /var/atv/setup.sh"
         fi
     fi
 }
@@ -8696,12 +8744,23 @@ device_ramdisk() {
     device_sshpass alpine
 
     local found
-    log "Waiting for device..."
-    print "* You may need to unplug and replug your device."
+    local ssh_wait=0
+    logt "Boot command sent. Waiting for SSH daemon inside SSH ramdisk (may take 15-60s)..."
+    print "* Keep device plugged in. You should NOT normally need to unplug/replug; status updates print every 10s."
     while [[ $found != 1 ]]; do
-        found=$($ssh -p $ssh_port root@127.0.0.1 "echo 1")
+        found=$($ssh -p $ssh_port root@127.0.0.1 "echo 1" 2>/dev/null)
+        [[ $found == 1 ]] && break
+        if (( ssh_wait % 10 == 0 )); then
+            logt "Waiting for ramdisk SSH... ${ssh_wait}s elapsed."
+            if [[ -n $iproxy_pid ]] && ! kill -0 $iproxy_pid 2>/dev/null; then
+                warn "iproxy process exited — restarting iproxy automatically..."
+                device_iproxy no-logging
+            fi
+        fi
+        ((ssh_wait+=2))
         sleep 2
     done
+    logt "SSH connected to ramdisk after ${ssh_wait}s. Starting jailbreak stage..."
 
     if [[ $mode == "jailbreak" && $device_type == AppleTV[23]* ]]; then
         device_jailbreak_atv

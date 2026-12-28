@@ -1,16 +1,24 @@
 diff --git a/exploit.c b/exploit.c
-index bde417f..1be6e1e 100755
+index bde417f..1f5b80a 100755
 --- a/exploit.c
 +++ b/exploit.c
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,15 @@
  #include <stdio.h>
  #include <stdlib.h>
  #include <stddef.h>
 +#include <time.h>
++
++static void log_ts(const char* msg) {
++    char tbuf[16];
++    time_t now = time(NULL);
++    strftime(tbuf, sizeof(tbuf), "%H:%M:%S", localtime(&now));
++    fprintf(stderr, "[%s] %s\n", tbuf, msg);
++    fflush(stderr);
++}
  
  #include <include/libexploit.h>
  #include <include/payload_gen.h>
-@@ -409,24 +410,50 @@ usb_device_t checkm8_exploit(usb_device_t device) {
+@@ -409,24 +418,65 @@ usb_device_t checkm8_exploit(usb_device_t device) {
      default_prog_cb(prog); // 98%
  
  #ifndef __APPLE__
@@ -19,29 +27,43 @@ index bde417f..1be6e1e 100755
 -#endif
 -    
 +    debug("wait for pwned DFU reconnect (unplug/replug if needed)");
-+    fprintf(stderr, "\n[*] Device reset. If it does not reappear automatically, unplug and replug the USB cable.\n");
-+    fprintf(stderr, "[*] Waiting up to 45 seconds for pwned DFU (PWND in serial number)...\n");
++    log_ts("Device USB reset complete. Waiting for it to re-enumerate in pwned DFU mode...");
++    log_ts("ACTION: If nothing happens within ~10s, unplug micro-USB for 3s and plug it back in.");
++    log_ts("Next: watching for 'PWND' in USB serial for up to 45s. You can also leave it alone if it reconnects on its own.");
 +    usb_close(device);
 +    device = NULL;
 +    struct timespec ts_start, ts_now;
 +    clock_gettime(CLOCK_MONOTONIC, &ts_start);
 +    double elapsed = 0.0;
++    double last_report = 0.0;
++    int seen_non_pwnd = 0;
 +    for(int tries = 0; elapsed < 45.0; tries++) {
 +        usb_device_t dev_now = usb_get_device_handle();
 +        if(dev_now) {
 +            if(usb_is_pwned_dfu(dev_now)) {
 +                device = dev_now;
-+                fprintf(stderr, "[*] Found pwned DFU device (%s).\n", dev_now->serial);
++                char sbuf[320];
++                snprintf(sbuf, sizeof(sbuf), "SUCCESS: Found pwned DFU device (%s). Continuing...", dev_now->serial);
++                log_ts(sbuf);
 +                break;
 +            }
-+            if(tries == 0) {
-+                fprintf(stderr, "[*] Found device in %s mode, waiting for PWND serial...\n", dev_now->serial);
++            if(!seen_non_pwnd) {
++                char sbuf[320];
++                snprintf(sbuf, sizeof(sbuf), "Found device (%s) but PWND not yet present. Continuing to wait...", dev_now->serial);
++                log_ts(sbuf);
++                seen_non_pwnd = 1;
 +            }
 +            usb_close(dev_now);
 +        }
 +        usleep(500000);
 +        clock_gettime(CLOCK_MONOTONIC, &ts_now);
 +        elapsed = (double)(ts_now.tv_sec - ts_start.tv_sec) + (double)(ts_now.tv_nsec - ts_start.tv_nsec) / 1000000000.0;
++        if(elapsed - last_report >= 5.0) {
++            last_report = elapsed;
++            char pbuf[256];
++            snprintf(pbuf, sizeof(pbuf), "Still waiting... %ds elapsed, %ds left (unplug/replug micro-USB now if not done yet).", (int)elapsed, (int)(45.0 - elapsed + 0.5));
++            log_ts(pbuf);
++        }
 +    }
 +    prog += 1;
 +#else
@@ -53,6 +75,7 @@ index bde417f..1be6e1e 100755
      free(payload);
      if(!device) {
 -        error("failed execute payload.");
++        log_ts("FAILURE: Device did not enter pwned DFU within 45s. Next step: re-enter clean DFU mode and retry, or use kDFU/external checkm8-a5.");
 +        error("failed execute payload (device did not appear in pwned DFU mode within timeout).");
          return NULL;
      }
@@ -66,6 +89,15 @@ index bde417f..1be6e1e 100755
      
      default_prog_cb(prog); // 100%
      debug("device is now in pwned DFU mode");
+@@ -1072,6 +1122,8 @@ void usage(char** argv) {
+ }
+ 
+ int main(int argc, char** argv) {
++    setvbuf(stdout, NULL, _IOLBF, 0);
++    setvbuf(stderr, NULL, _IONBF, 0);
+     if(argc >= 4 && !strcmp(argv[argc - 2], "--ecid")) {
+         char *end = NULL;
+         uint64_t ecid = strtoull(argv[argc - 1], &end, 0);
 diff --git a/usb.c b/usb.c
 index 491e1b3..5927329 100755
 --- a/usb.c
