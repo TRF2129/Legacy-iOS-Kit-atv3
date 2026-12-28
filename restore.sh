@@ -140,6 +140,7 @@ List of options:
     --wsl-busid=<busid>       Specify usbipd busid of device on Windows to connect to in WSL
     --skip-verify             Skip verification checks for IPSW selection
     --sshrd                   Enter SSH ramdisk mode
+    --sshrd-diagnose          Diagnose boot chain assuming pwned DFU (AppleTV3,2)
     --sshrd-menu              Re-enter SSH ramdisk menu (device must be in SSH ramdisk mode)
 
 For 32-bit devices compatible with restores/downgrades (see README):
@@ -2572,6 +2573,7 @@ device_wait_sshrd() {
                 * ) warn "No Apple device visible over USB right now. If it just re-enumerated, give it a few seconds.";;
             esac
             logt "Waiting for ramdisk SSH... ${ssh_wait}s elapsed."
+            device_diag_state "ssh-wait"
         fi
         if (( ssh_wait >= wait_max )); then
             error "Failed to connect to SSH ramdisk after ${wait_max}s. Unplug and replug the USB cable, then try again. If the device is still in Recovery mode, the ramdisk did not boot."
@@ -8517,7 +8519,35 @@ device_jailbreak_atv() {
     fi
 }
 
+device_diag_state() {
+    # usage: device_diag_state <stage>
+    [[ $sshrd_diagnose == 1 ]] || return 0
+    local stage="$1"
+    local response
+    response="$(timeout 3 $irecovery -q 2>&1)"
+    logt "DIAG [$stage] irecovery: $response"
+    logt "DIAG [$stage] lsusb: $(lsusb 2>/dev/null | grep '05ac:' || true)"
+    if [[ -n $iproxy_pid ]]; then
+        if kill -0 $iproxy_pid 2>/dev/null; then
+            logt "DIAG [$stage] iproxy PID $iproxy_pid is running"
+        else
+            logt "DIAG [$stage] iproxy PID $iproxy_pid is not running"
+        fi
+    fi
+    if [[ $device_disable_usbmuxd != 1 ]]; then
+        logt "DIAG [$stage] usbmuxd processes: $(pgrep -a usbmuxd 2>/dev/null || true)"
+    fi
+}
+
 device_ramdisk() {
+    if [[ $sshrd_diagnose == 1 ]]; then
+        warn "DIAGNOSTIC MODE: assuming pwned DFU only because --sshrd-diagnose was requested."
+        print "* This does not prove the exploit worked; each transition will be verified and logged."
+        select_yesno "Continue with the pwned-DFU assumption?" 0
+        [[ $? == 1 ]] || error "Diagnostic cancelled."
+        device_pwndfu=1
+        device_pwnd="diagnostic-assumed"
+    fi
     local comps=("iBSS" "iBEC" "DeviceTree" "Kernelcache")
     local name
     local iv
@@ -8557,6 +8587,8 @@ device_ramdisk() {
     fi
     version=$device_target_vers
     build_id=$device_target_build
+    logt "DIAG ramdisk target: type=$device_type version=$version build=$build_id mode=$device_mode"
+    device_diag_state "before-pwn"
     bundle+="${device_type}_${version}_${build_id}.bundle"
     if [[ -z $ipsw_justboot_path ]]; then
         local ipsw_path=$(ls ../${device_type}*${build_id}_Restore.ipsw 2>/dev/null)
@@ -8723,13 +8755,21 @@ device_ramdisk() {
         return
     fi
 
-    if [[ $1 == "jailbreak" || $1 == "justboot" || $device_type == "iPod2,1" ]]; then
+    if [[ $sshrd_diagnose == 1 && $device_type == "AppleTV3,2" ]]; then
+        # Bypass repwning only for this explicit diagnostic. Always perform the
+        # patched-iBSS stage that the missing-PWND fallback can otherwise skip.
+        logt "DIAG assuming current pwned DFU; sending patched iBSS explicitly"
+        warn "DIAG existing helper performs gaster reset then irecovery -f pwnediBSS.dfu; watch for reset side effects"
+        device_send_unpacked_ibss
+        device_diag_state "after-patched-iBSS"
+    elif [[ $1 == "jailbreak" || $1 == "justboot" || $device_type == "iPod2,1" ]]; then
         device_enter_mode pwnDFU
     elif [[ $device_proc == 1 ]]; then
         device_enter_mode DFU
     else
         device_buttons
     fi
+    device_diag_state "after-pwn-selection"
 
     if [[ $device_type == "iPad1,1" && $build_id != "9"* ]]; then
         patch_ibss
@@ -8763,21 +8803,26 @@ device_ramdisk() {
             sleep 3
         fi
     fi
+    device_diag_state "after-iBEC"
     device_find_mode Recovery
+    device_diag_state "after-recovery-check"
     if [[ $1 != "justboot" ]]; then
         log "Sending ramdisk..."
         $irecovery -f Ramdisk.dmg || error "Failed to upload ramdisk."
         log "Running ramdisk"
         $irecovery -c "getenv ramdisk-delay" # required for s5l8900
         $irecovery -c ramdisk || error "Failed to execute ramdisk command."
+        device_diag_state "after-ramdisk-command"
     fi
     log "Sending DeviceTree..."
     $irecovery -f DeviceTree.dec || error "Failed to upload DeviceTree."
     log "Running devicetree"
     $irecovery -c devicetree || error "Failed to execute devicetree command."
+    device_diag_state "after-devicetree"
     log "Sending KernelCache..."
     $irecovery -f Kernelcache.dec || error "Failed to upload KernelCache."
     $irecovery -c bootx || error "Failed to execute bootx command."
+    device_diag_state "after-bootx"
 
     if [[ $1 == "justboot" ]]; then
         log "Device should now boot."
@@ -14177,6 +14222,7 @@ for i in "$@"; do
         "--pwn"             ) main_argmode="pwned-ibss";;
         "--pwn-gaster"       ) device_use_gaster=1; main_argmode="pwned-ibss";;
         "--sshrd"           ) main_argmode="device_enter_ramdisk";;
+        "--sshrd-diagnose"   ) sshrd_diagnose=1; main_argmode="device_enter_ramdisk";;
         "--sshrd-menu"      ) device_argmode="entry"; main_argmode="device_enter_ramdisk_menu";;
 
         # please dont use these, unless you know what youre doing
