@@ -55,13 +55,13 @@ def get_data(device, amount):
         part = min(amount, MAX_PACKET_SIZE)
         ret = device.ctrl_transfer(0xA1, 2, 0, 0, part, 5000)
         assert len(ret) == part
-        data += ret.tobytes()
+        data += ret.tostring()
         amount -= part
     return data
 
 def request_image_validation(device):
     #print 'Requesting image validation.'
-    assert device.ctrl_transfer(0x21, 1, 0, 0, b'', 1000) == 0
+    assert device.ctrl_transfer(0x21, 1, 0, 0, '', 1000) == 0
     device.ctrl_transfer(0xA1, 3, 0, 0, 6, 1000)
     device.ctrl_transfer(0xA1, 3, 0, 0, 6, 1000)
     device.ctrl_transfer(0xA1, 3, 0, 0, 6, 1000)

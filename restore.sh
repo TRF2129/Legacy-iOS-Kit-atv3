@@ -3073,16 +3073,7 @@ device_enter_mode() {
             elif [[ $device_proc == 6 ]]; then
                 tool="litera1n"
                 if [[ $device_type == "AppleTV3,2" ]]; then
-                    # AppleTV3,2 (S5L8947 / iBoot-1458.2) is checkm8-compatible and gaster
-                    # has a full config for it. gaster's adaptive USB abort-timeout sweep
-                    # and self-retrying stage loop are far more reliable on Linux than the
-                    # fixed-timing Python ipwndfu, which only works when the UaF cancel lands
-                    # in a narrow host-specific window.
-                    if [[ $platform == "linux" ]]; then
-                        tool="gaster"
-                    else
-                        tool="ipwnder"
-                    fi
+                    tool="ipwnder"
                 elif [[ $platform == "macos" ]]; then
                     tool="ipwnder32"
                     if [[ $platform_arch == "arm64" ]]; then
@@ -3109,20 +3100,10 @@ device_enter_mode() {
                 print "* If pwning stalls, use kDFU from a jailbroken device, checkm8-a5 on external hardware, or restore to a signed version."
             fi
             if [[ $tool == "gaster" ]]; then
-                # gaster pwn self-retries (adaptive USB abort-timeout sweep in SETUP, and a
-                # RESET->SETUP->SPRAY->PATCH loop) until it detects PWND:[checkm8]. Bound it so
-                # a wedged/disconnected device cannot hang the script indefinitely.
-                local gaster_to="$wsl_to"
-                [[ -z $gaster_to ]] && gaster_to="timeout 120"
-                $gaster_to $gaster pwn
+                $wsl_to $gaster pwn
                 tool_pwned=$?
                 log "gaster reset"
-                timeout 20 $gaster reset 2>/dev/null
-                if [[ $device_type == "AppleTV3,2" && $tool_pwned != 0 ]]; then
-                    warn "gaster pwn failed (code $tool_pwned). Falling back to C pwnedDFU..."
-                    $wsl_to $sudo "$dir/pwnedDFU" -p
-                    tool_pwned=$?
-                fi
+                $gaster reset
             elif [[ $tool == "a6meowing" ]]; then
                 $wsl_to $a6meowing
                 tool_pwned=$?
@@ -3144,11 +3125,25 @@ device_enter_mode() {
                 $primepwn
                 tool_pwned=$?
             elif [[ $tool == "ipwnder" ]]; then
-                # AppleTV3,2 on Linux is handled by gaster above; this branch covers the
-                # remaining ipwnder cases (e.g. AppleTV3,2 on macOS).
-                logt "Running pwning tool ($ipwnder -p). Live console stream is ON."
-                $wsl_to $ipwnder -p
-                tool_pwned=$?
+                if [[ $device_type == "AppleTV3,2" && $platform == "linux" && -n $(command -v python3) && -s ../resources/ipwndfu/checkm8.py ]]; then
+                    logt "Running official axi0mX ipwndfu (Python) for AppleTV3,2 (exact iBoot-1458.2 reference exploit)..."
+                    print "* Official ipwndfu now handles pwned DFU for AppleTV3,2 on Linux, with timestamped console output."
+                    $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
+                    tool_pwned=$?
+                    if [[ $tool_pwned != 0 ]]; then
+                        warn "Official ipwndfu failed (code $tool_pwned). Falling back to C pwnedDFU..."
+                        $wsl_to $sudo "$dir/pwnedDFU" -p
+                        tool_pwned=$?
+                    fi
+                elif [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
+                    logt "Running pwning tool (pwnedDFU -p) as root on Linux for AppleTV3,2."
+                    $wsl_to $sudo "$dir/pwnedDFU" -p
+                    tool_pwned=$?
+                else
+                    logt "Running pwning tool ($ipwnder -p). Live console stream is ON."
+                    $wsl_to $ipwnder -p
+                    tool_pwned=$?
+                fi
             fi
             logt "Pwning tool ($tool) exited with code $tool_pwned. Checking device USB mode..."
             # Poll up to 20s for PWND serial after payload execution / USB re-enumeration
