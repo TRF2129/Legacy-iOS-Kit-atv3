@@ -3111,14 +3111,20 @@ device_enter_mode() {
 
             device_enter_mode DFU
 
-            # Do not trust a cached device_mode: checkm8 requires SecureROM DFU now.
-            if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]] && ! lsusb 2>/dev/null | grep -q "05ac:1227"; then
-                warn "AppleTV3,2 is not currently in DFU mode; starting the Apple TV DFU helper..."
-                device_mode=
-                device_dfuhelper
-            fi
-            if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]] && ! lsusb 2>/dev/null | grep -q "05ac:1227"; then
-                error "AppleTV3,2 is not in DFU mode (05ac:1227). Re-enter DFU and try again."
+            # PID 1227 alone cannot distinguish SecureROM DFU from LLB/iBSS soft DFU.
+            # Require a fresh identity query before running checkm8.
+            if [[ $device_type == "AppleTV3,2" && $platform == "linux" ]]; then
+                local dfu_identity="$(timeout 3 $irecovery -q 2>/dev/null)"
+                if [[ $dfu_identity != *"MODE: DFU"* || $dfu_identity != *"SRTG: iBoot-1458.2]"* ]]; then
+                    warn "AppleTV3,2 is not in SecureROM DFU (iBoot-1458.2); starting the Apple TV DFU helper..."
+                    device_mode=
+                    device_dfuhelper
+                    dfu_identity="$(timeout 3 $irecovery -q 2>/dev/null)"
+                fi
+                if [[ $dfu_identity != *"MODE: DFU"* || $dfu_identity != *"SRTG: iBoot-1458.2]"* ]]; then
+                    error "AppleTV3,2 is not in SecureROM DFU mode (iBoot-1458.2). Re-enter DFU and try again." "$dfu_identity"
+                fi
+                logt "Confirmed SecureROM DFU: $dfu_identity"
             fi
 
             tool="gaster"
@@ -3173,8 +3179,8 @@ device_enter_mode() {
                     $wsl_to $gaster pwn
                     tool_pwned=$?
                 fi
-                log "gaster reset"
-                timeout 10 $gaster reset 2>/dev/null
+                # Do not reset here: PWND must be verified independently before any
+                # further USB reset or iBSS operation.
             elif [[ $tool == "a6meowing" ]]; then
                 $wsl_to $a6meowing
                 tool_pwned=$?
@@ -3253,7 +3259,7 @@ device_enter_mode() {
                 # devices, see the check above), so SRTG=N/A alone does NOT mean "already
                 # in pwned iBSS". Only pass through when pwning actually succeeded this
                 # time, or a pwned iBSS was sent earlier in this run (device_ibss_sent).
-                if [[ -n $idi_output && $device_srtg != "iBoot"* && ( $tool_pwned == 0 || $device_ibss_sent == 1 ) ]]; then
+                if [[ -n $idi_output && $device_srtg != "iBoot"* && $device_ibss_sent == 1 ]]; then
                     logt "Device already in pwned iBSS mode (SRTG=${device_srtg:-none}). Continuing..."
                 else
                     logt "PWND not found and pwning tool exited with code $tool_pwned (tool output above has details)."
@@ -3324,27 +3330,31 @@ device_send_unpacked_ibss() {
         error "Failed to send iBSS after retries. Your device has likely failed to enter PWNED DFU mode." \
               "* You might need to exit DFU and (re-)enter PWNED DFU mode before retrying."
     fi
-    device_ibss_sent=1
-    logt "iBSS sent successfully. Waiting up to 15s for device to boot into pwned iBSS..."
+    logt "iBSS upload finished. Waiting up to 15s to validate device state..."
     local idi_output=""
     local qwait=0
     while (( qwait < 15 )); do
-        idi_output="$($irecovery -q 2>&1)"
-        if [[ -n $idi_output && $idi_output != "ERROR"* ]]; then
+        idi_output="$(timeout 2 $irecovery -q 2>/dev/null)"
+        if [[ -n $idi_output && $idi_output == *"CPID:"* && $idi_output == *"MODE:"* ]]; then
             break
         fi
         sleep 1
         ((qwait++))
     done
-    logt "Post-iBSS irecovery query returned after ${qwait}s."
+    logt "Post-iBSS query response after ${qwait}s: $idi_output"
     device_pwnd="$(echo "$idi_output" | awk '/^PWND/ {print $2}')"
-    if [[ -z $device_pwnd && $idi_output != "ERROR"* ]]; then
-        log "Device should now be in pwned iBSS mode."
-    elif [[ $device_proc == 5 ]]; then
+    if [[ -z $idi_output || $idi_output != *"CPID:"* || $idi_output != *"MODE:"* ]]; then
+        error "Could not validate device state after iBSS upload; empty or invalid query response."
+    fi
+    device_ibss_sent=1
+    if [[ -z $device_pwnd ]]; then
+        log "Device responded after iBSS upload; no PWND marker in current mode."
+    else
+        log "Device is in pwned mode after iBSS upload: $device_pwnd"
+    fi
+    if [[ $device_proc == 5 && -z $device_pwnd ]]; then
         error "Device failed to enter pwned iBSS mode." \
               "* If you are using Arduino for checkm8-a5, make sure you are using my (LukeZGD) or synackuk fork of checkm8-a5. Do not use a1exdandy checkm8-a5."
-    else
-        error "Device failed to enter pwned iBSS mode."
     fi
 }
 
@@ -8745,7 +8755,9 @@ device_ramdisk() {
             ((ibec_try++))
             sleep 1
         done
-        [[ $ibec_ok != 0 ]] && warn "iBEC send had errors; continuing to device_find_mode Recovery check."
+        if [[ $ibec_ok != 0 ]]; then
+            error "Failed to send iBEC after 20 attempts; cannot continue to ramdisk boot."
+        fi
         if [[ $device_pwnrec == 1 ]]; then
             $irecovery -c "go"
             sleep 3
@@ -8754,18 +8766,18 @@ device_ramdisk() {
     device_find_mode Recovery
     if [[ $1 != "justboot" ]]; then
         log "Sending ramdisk..."
-        $irecovery -f Ramdisk.dmg
+        $irecovery -f Ramdisk.dmg || error "Failed to upload ramdisk."
         log "Running ramdisk"
         $irecovery -c "getenv ramdisk-delay" # required for s5l8900
-        $irecovery -c ramdisk
+        $irecovery -c ramdisk || error "Failed to execute ramdisk command."
     fi
     log "Sending DeviceTree..."
-    $irecovery -f DeviceTree.dec
+    $irecovery -f DeviceTree.dec || error "Failed to upload DeviceTree."
     log "Running devicetree"
-    $irecovery -c devicetree
+    $irecovery -c devicetree || error "Failed to execute devicetree command."
     log "Sending KernelCache..."
-    $irecovery -f Kernelcache.dec
-    $irecovery -c bootx
+    $irecovery -f Kernelcache.dec || error "Failed to upload KernelCache."
+    $irecovery -c bootx || error "Failed to execute bootx command."
 
     if [[ $1 == "justboot" ]]; then
         log "Device should now boot."
