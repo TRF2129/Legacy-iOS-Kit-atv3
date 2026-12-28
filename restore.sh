@@ -2536,6 +2536,52 @@ device_iproxy() {
     sleep 1
 }
 
+device_wait_sshrd() {
+    # Shared helper for both SSH ramdisk boot paths: wait for ramdisk SSH with a
+    # timeout, restarting iproxy/usbmuxd if they died, and logging the actual
+    # device state every 10s (still Recovery/DFU = ramdisk did not boot; device
+    # seen over USB = SSH should be imminent). $1 = extra args for device_iproxy
+    # on restart, $2 = optional message to print after connecting.
+    local found
+    local iproxy_args="$1"
+    local ok_msg="$2"
+    local ssh_wait=0
+    local wait_max=240
+    local state
+    while [[ $found != 1 ]]; do
+        found=$($ssh -o ConnectTimeout=5 -p $ssh_port root@127.0.0.1 "echo 1" 2>/dev/null)
+        [[ $found == 1 ]] && break
+        if (( ssh_wait % 10 == 0 )); then
+            if [[ -n $iproxy_pid ]] && ! kill -0 $iproxy_pid 2>/dev/null; then
+                warn "iproxy process exited - restarting iproxy automatically..."
+                device_iproxy $iproxy_args
+            fi
+            if [[ $device_disable_usbmuxd != 1 && ! -e ../resources/new && -x "$dir/usbmuxd" ]] && ! pgrep -f "$dir/usbmuxd" >/dev/null; then
+                warn "usbmuxd process died - restarting it automatically..."
+                $sudo -b "$dir/usbmuxd" -pf &>>../saved/usbmuxd.log
+                sleep 2
+            fi
+            device_find_all
+            state=$?
+            case $state in
+                1 ) warn "Device is in DFU mode - the SSH ramdisk did not boot.";;
+                2 ) warn "Device is still in Recovery mode - the SSH ramdisk did not boot.";;
+                3 ) warn "Device is in WTF mode - the SSH ramdisk did not boot.";;
+                4 ) logt "Device is seen over USB - SSH connection should be imminent.";;
+                * ) warn "No Apple device visible over USB right now. If it just re-enumerated, give it a few seconds.";;
+            esac
+            logt "Waiting for ramdisk SSH... ${ssh_wait}s elapsed."
+        fi
+        if (( ssh_wait >= wait_max )); then
+            error "Failed to connect to SSH ramdisk after ${wait_max}s. Unplug and replug the USB cable, then try again. If the device is still in Recovery mode, the ramdisk did not boot."
+        fi
+        ((ssh_wait+=2))
+        sleep 2
+    done
+    logt "SSH connected to ramdisk after ${ssh_wait}s."
+    [[ -n $ok_msg ]] && logt "$ok_msg"
+}
+
 device_find_all() {
     # find device stuff from palera1n legacy
     local opt
@@ -8302,24 +8348,9 @@ device_ramdisk64() {
     fi
     device_sshpass alpine
 
-    local found
-    local ssh_wait=0
-    logt "Boot command sent. Waiting for SSH daemon inside SSH ramdisk (may take 15-60s)..."
-    print "* Keep device plugged in. You should NOT normally need to unplug/replug; status updates print every 10s."
-    while [[ $found != 1 ]]; do
-        found=$($ssh -p $ssh_port root@127.0.0.1 "echo 1" 2>/dev/null)
-        [[ $found == 1 ]] && break
-        if (( ssh_wait % 10 == 0 )); then
-            logt "Waiting for ramdisk SSH... ${ssh_wait}s elapsed."
-            if [[ -n $iproxy_pid ]] && ! kill -0 $iproxy_pid 2>/dev/null; then
-                warn "iproxy process exited — restarting iproxy automatically..."
-                device_iproxy no-logging
-            fi
-        fi
-        ((ssh_wait+=2))
-        sleep 2
-    done
-    logt "SSH connected to ramdisk after ${ssh_wait}s."
+    local iproxy_args="no-logging"
+    [[ $device_ramdisk_ios8 == 1 ]] && iproxy_args="no-logging 44"
+    device_wait_sshrd "$iproxy_args"
 
     case $1 in
         "getversion" ) device_datetime_cmd;;
@@ -8723,24 +8754,7 @@ device_ramdisk() {
     fi
     device_sshpass alpine
 
-    local found
-    local ssh_wait=0
-    logt "Boot command sent. Waiting for SSH daemon inside SSH ramdisk (may take 15-60s)..."
-    print "* Keep device plugged in. You should NOT normally need to unplug/replug; status updates print every 10s."
-    while [[ $found != 1 ]]; do
-        found=$($ssh -p $ssh_port root@127.0.0.1 "echo 1" 2>/dev/null)
-        [[ $found == 1 ]] && break
-        if (( ssh_wait % 10 == 0 )); then
-            logt "Waiting for ramdisk SSH... ${ssh_wait}s elapsed."
-            if [[ -n $iproxy_pid ]] && ! kill -0 $iproxy_pid 2>/dev/null; then
-                warn "iproxy process exited — restarting iproxy automatically..."
-                device_iproxy no-logging
-            fi
-        fi
-        ((ssh_wait+=2))
-        sleep 2
-    done
-    logt "SSH connected to ramdisk after ${ssh_wait}s. Starting jailbreak stage..."
+    device_wait_sshrd "no-logging" "Starting jailbreak stage..."
 
     if [[ $mode == "jailbreak" && $device_type == AppleTV[23]* ]]; then
         device_jailbreak_atv
