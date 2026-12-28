@@ -3177,22 +3177,30 @@ device_enter_mode() {
                     print "* Official ipwndfu now handles pwned DFU for AppleTV3,2 on Linux, with timestamped console output."
                     $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
                     tool_pwned=$?
-                    # Over USB/IP (WSL), the device re-enumeration after the exploit's USB
-                    # resets races the usbip re-attach; if ipwndfu missed the window, the
-                    # device usually re-enters SecureROM DFU within seconds. Wait up to 15s
-                    # for DFU mode and retry the exploit once before the C fallback.
+                    # After the exploit's final USB reset, watch what the device actually
+                    # does: re-enter SecureROM DFU (05ac:1227) within seconds if the heap
+                    # corruption landed and the payload rebooted it, or come back as another
+                    # 05ac PID (Recovery/normal mode) - or not at all - if it did not take.
                     if [[ $tool_pwned != 0 ]]; then
                         local dwait=0
-                        while (( dwait < 15 )) && ! lsusb 2>/dev/null | grep -q "05ac:1227"; do
+                        local usb_pid
+                        while (( dwait < 15 )); do
+                            usb_pid="$(lsusb 2>/dev/null | grep -o '05ac:12[0-9a-f][0-9a-f]' | head -1 | cut -d: -f2)"
+                            if [[ $usb_pid == "1227" ]]; then
+                                logt "Device re-entered DFU mode after \${dwait}s - retrying official ipwndfu once..."
+                                $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
+                                tool_pwned=$?
+                                break
+                            elif [[ -n $usb_pid ]]; then
+                                warn "Device re-enumerated as 05ac:$usb_pid (not DFU) after ipwndfu failure - the exploit did not take, the device rebooted out of DFU."
+                                break
+                            fi
                             sleep 1
                             ((dwait++))
                         done
-                        if lsusb 2>/dev/null | grep -q "05ac:1227"; then
-                            logt "Device is back in DFU mode after \${dwait}s - retrying official ipwndfu once..."
-                            $sudo env PYTHONPATH=../resources/ipwndfu python3 ../resources/ipwndfu/checkm8.py
-                            tool_pwned=$?
-                        else
-                            warn "Device did not re-enter DFU mode after ipwndfu failure (it likely rebooted to Recovery mode)."
+                        if [[ $dwait -ge 15 && -z $usb_pid ]]; then
+                            warn "Device did not re-enumerate at all within 15s after ipwndfu failure."
+                            warn "It may have hung mid-reboot: unplug/replug the cable, then re-enter DFU and try again."
                         fi
                         if [[ $tool_pwned != 0 ]] && lsusb 2>/dev/null | grep -q "05ac:1227"; then
                             warn "Official ipwndfu failed (code $tool_pwned). Falling back to C pwnedDFU..."
